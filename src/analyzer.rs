@@ -474,27 +474,13 @@ fn first_piece_along_ray(
 }
 
 /// Returns an instant Caro-Kann Defense book move when playing as Black in recognized lines.
+#[cfg(test)]
 pub fn caro_kann_book_move(fen: &str, player_color: PlayerColor) -> Option<&'static str> {
-    if player_color != PlayerColor::Black {
-        return None;
-    }
-
-    match board_placement(fen) {
-        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR" => Some("c7c6"),
-        "rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR" => Some("d7d5"),
-        "rnbqkbnr/pp1ppppp/2p5/8/4P3/2N5/PPPP1PPP/R1BQKBNR" => Some("d7d5"),
-        "rnbqkbnr/pp1ppppp/2p5/8/4P3/5N2/PPPP1PPP/RNBQKB1R" => Some("d7d5"),
-        "rnbqkbnr/pp1ppppp/2p5/8/2P1P3/8/PP1P1PPP/RNBQKBNR" => Some("d7d5"),
-        "rnbqkbnr/pp2pppp/2p5/3pP3/3P4/8/PPP2PPP/RNBQKBNR" => Some("c8f5"),
-        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR" => Some("d5e4"),
-        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPPN1PPP/R1BQKBNR" => Some("d5e4"),
-        "rnbqkbnr/pp2pppp/2p5/3P4/3P4/8/PPP2PPP/RNBQKBNR" => Some("c6d5"),
-        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/5P2/PPP3PP/RNBQKBNR" => Some("d5e4"),
-        "rnbqkbnr/pp2pppp/2p5/3p4/4P3/2N2N2/PPPP1PPP/R1BQKB1R" => Some("c8g4"),
-        "rn1qkbnr/pp2pppp/2p5/3pPb2/3P4/5N2/PPP2PPP/RNBQKB1R" => Some("e7e6"),
-        "rnbqkbnr/pp2pppp/2p5/8/3PN3/8/PPP2PPP/R1BQKBNR" => Some("c8f5"),
-        _ => None,
-    }
+    crate::openings::book_move_for_opening(
+        crate::openings::DEFAULT_BLACK_OPENING_ID,
+        fen,
+        player_color,
+    )
 }
 
 #[cfg(test)]

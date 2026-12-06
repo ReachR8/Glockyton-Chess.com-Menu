@@ -1,6 +1,9 @@
-use crate::analyzer::{MoveAnalyzer, caro_kann_book_move, infer_uci_move, parse_board};
+use crate::analyzer::{MoveAnalyzer, infer_uci_move, parse_board};
 use crate::engine::{EvalScore, MIN_ELO, StockfishEngine};
 use crate::license::{self, LicenseError, LicenseSession};
+use crate::openings::{
+    self, OPENING_NONE_ID, OpeningPrefs, OpeningSide,
+};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
@@ -31,6 +34,13 @@ struct LicenseCheckResult {
     result: Result<LicenseSession, LicenseError>,
 }
 
+#[derive(Clone)]
+struct OpeningRuntimeConfig {
+    white_opening_id: String,
+    black_opening_id: String,
+    allow_openings: bool,
+}
+
 #[derive(Default)]
 struct OverlayState {
     best_move: Option<String>,
@@ -56,8 +66,11 @@ pub struct ChessCoachApp {
     movetime_shared: Arc<AtomicU16>,
     brilliant_enabled: bool,
     brilliant_shared: Arc<AtomicBool>,
-    caro_kann_enabled: bool,
-    caro_kann_shared: Arc<AtomicBool>,
+    opening_prefs: OpeningPrefs,
+    opening_shared: Arc<Mutex<OpeningRuntimeConfig>>,
+    show_opening_search: bool,
+    opening_search_query: String,
+    opening_side_filter: Option<PlayerColor>,
     config: VisionConfig,
     watching: bool,
     show_overlay: bool,
@@ -96,6 +109,12 @@ impl Default for ChessCoachApp {
 
         let initial_elo = 1500;
         let initial_movetime = DEFAULT_BULLET_MOVETIME_MS;
+        let opening_prefs = OpeningPrefs::load();
+        let opening_shared = Arc::new(Mutex::new(OpeningRuntimeConfig {
+            white_opening_id: opening_prefs.white_opening_id.clone(),
+            black_opening_id: opening_prefs.black_opening_id.clone(),
+            allow_openings: false,
+        }));
         let saved_key = license::load_saved_key();
         let (license_key_input, license_status, license_checking, license_rx) =
             if let Some(ref key) = saved_key {
@@ -131,8 +150,11 @@ impl Default for ChessCoachApp {
             movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
             brilliant_enabled: false,
             brilliant_shared: Arc::new(AtomicBool::new(false)),
-            caro_kann_enabled: true,
-            caro_kann_shared: Arc::new(AtomicBool::new(true)),
+            opening_prefs,
+            opening_shared,
+            show_opening_search: false,
+            opening_search_query: String::new(),
+            opening_side_filter: None,
             config,
             watching: false,
             show_overlay: false,
@@ -189,6 +211,13 @@ impl ChessCoachApp {
         self.max_elo_shared.store(session.max_elo, Ordering::Relaxed);
         self.max_movetime_shared
             .store(session.max_movetime_ms, Ordering::Relaxed);
+        let is_normal = session.tier != "lite_1d";
+        if let Ok(mut guard) = self.opening_shared.lock() {
+            guard.allow_openings = is_normal;
+        }
+        if !is_normal {
+            self.show_opening_search = false;
+        }
         if self.elo > session.max_elo {
             self.elo = session.max_elo;
             self.elo_shared.store(self.elo, Ordering::Relaxed);
@@ -200,9 +229,21 @@ impl ChessCoachApp {
         }
     }
 
+    fn sync_opening_runtime(&self, allow_openings: bool) {
+        if let Ok(mut guard) = self.opening_shared.lock() {
+            guard.white_opening_id = self.opening_prefs.white_opening_id.clone();
+            guard.black_opening_id = self.opening_prefs.black_opening_id.clone();
+            guard.allow_openings = allow_openings;
+        }
+    }
+
     fn lock_session(&mut self, reason: String, clear_saved: bool) {
         self.stop_watching();
         self.calibrating = false;
+        self.show_opening_search = false;
+        if let Ok(mut guard) = self.opening_shared.lock() {
+            guard.allow_openings = false;
+        }
         self.license_session = None;
         self.active_raw_key = None;
         self.last_heartbeat_at = None;
@@ -245,7 +286,7 @@ impl ChessCoachApp {
         let max_elo_shared = Arc::clone(&self.max_elo_shared);
         let max_movetime_shared = Arc::clone(&self.max_movetime_shared);
         let brilliant_shared = Arc::clone(&self.brilliant_shared);
-        let caro_kann_shared = Arc::clone(&self.caro_kann_shared);
+        let opening_shared = Arc::clone(&self.opening_shared);
         let overlay_state = Arc::clone(&self.overlay_state);
         let ctx_clone = ctx.clone();
 
@@ -377,7 +418,7 @@ impl ChessCoachApp {
                                     applied_elo,
                                     &movetime_shared,
                                     &max_movetime_shared,
-                                    &caro_kann_shared,
+                                    &opening_shared,
                                     &stop_clone,
                                     &overlay_state,
                                     &ctx_clone,
@@ -427,7 +468,7 @@ impl ChessCoachApp {
                             applied_elo,
                             &movetime_shared,
                             &max_movetime_shared,
-                            &caro_kann_shared,
+                            &opening_shared,
                             &stop_clone,
                             &overlay_state,
                             &ctx_clone,
@@ -1125,10 +1166,212 @@ impl eframe::App for ChessCoachApp {
                     });
                 });
 
-            // Leave open space above the bottom control dock so background art stays prominent
-            let dock_height = if self.show_bounds { 268.0 } else { 236.0 };
-            let spacer = (ui.available_height() - dock_height).max(8.0);
-            ui.add_space(spacer);
+            let is_normal_tier = session.tier != "lite_1d";
+
+            if self.show_opening_search && is_normal_tier {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 225))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Opening Book Search")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(45, 212, 191)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Close").clicked() {
+                                    self.show_opening_search = false;
+                                }
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.opening_search_query)
+                                    .hint_text("Search opening, ECO (B12), or moves...")
+                                    .desired_width(ui.available_width() - 48.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.opening_search_query.is_empty(),
+                                    egui::Button::new("Clear"),
+                                )
+                                .clicked()
+                            {
+                                self.opening_search_query.clear();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.opening_side_filter, None, "All");
+                            ui.selectable_value(
+                                &mut self.opening_side_filter,
+                                Some(PlayerColor::White),
+                                "White",
+                            );
+                            ui.selectable_value(
+                                &mut self.opening_side_filter,
+                                Some(PlayerColor::Black),
+                                "Black",
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let matches = openings::search_openings(
+                                    &self.opening_search_query,
+                                    self.opening_side_filter,
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{} found", matches.len()))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(150, 160, 175)),
+                                );
+                            });
+                        });
+
+                        ui.add_space(4.0);
+                        let matches = openings::search_openings(
+                            &self.opening_search_query,
+                            self.opening_side_filter,
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(155.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if matches.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No matching openings found.")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(155, 165, 180)),
+                                    );
+                                }
+                                for spec in matches {
+                                    let is_selected = match spec.side {
+                                        OpeningSide::White => {
+                                            self.opening_prefs.white_opening_id == spec.id
+                                        }
+                                        OpeningSide::Black => {
+                                            self.opening_prefs.black_opening_id == spec.id
+                                        }
+                                        OpeningSide::Both => {
+                                            self.opening_prefs.id_for(self.config.player_color)
+                                                == spec.id
+                                        }
+                                    };
+                                    let stroke_color = if is_selected {
+                                        Color32::from_rgb(45, 212, 191)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                    };
+                                    let fill_color = if is_selected {
+                                        Color32::from_rgba_unmultiplied(20, 72, 68, 170)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(20, 25, 34, 185)
+                                    };
+
+                                    let resp = egui::Frame::NONE
+                                        .fill(fill_color)
+                                        .stroke(Stroke::new(1.0, stroke_color))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                let (side_txt, side_col) = match spec.side {
+                                                    OpeningSide::White => (
+                                                        "W",
+                                                        Color32::from_rgb(235, 240, 248),
+                                                    ),
+                                                    OpeningSide::Black => (
+                                                        "B",
+                                                        Color32::from_rgb(160, 172, 190),
+                                                    ),
+                                                    OpeningSide::Both => (
+                                                        "ANY",
+                                                        Color32::from_rgb(45, 212, 191),
+                                                    ),
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(format!("[{}]", side_txt))
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(side_col),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(spec.name)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(240, 244, 250)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if is_selected {
+                                                            ui.label(
+                                                                egui::RichText::new("ACTIVE")
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .color(Color32::from_rgb(
+                                                                        45, 212, 191,
+                                                                    )),
+                                                            );
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(spec.eco)
+                                                                .size(10.5)
+                                                                .color(Color32::from_rgb(
+                                                                    150, 165, 185,
+                                                                )),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(spec.line)
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(165, 175, 190)),
+                                            );
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+
+                                    if resp.clicked() {
+                                        let target_color = match spec.side {
+                                            OpeningSide::White => PlayerColor::White,
+                                            OpeningSide::Black => PlayerColor::Black,
+                                            OpeningSide::Both => self.config.player_color,
+                                        };
+                                        self.opening_prefs.set_for(target_color, spec.id);
+                                        self.opening_prefs.save();
+                                        self.sync_opening_runtime(true);
+                                        if let Ok(mut st) = self.overlay_state.lock() {
+                                            let side_name = match target_color {
+                                                PlayerColor::White => "White",
+                                                PlayerColor::Black => "Black",
+                                            };
+                                            st.status = format!(
+                                                "{} opening: {}",
+                                                side_name, spec.name
+                                            );
+                                        }
+                                        self.show_opening_search = false;
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    });
+                ui.add_space(6.0);
+            } else {
+                // Leave open space above the bottom control dock so background art stays prominent
+                let dock_height = if self.show_bounds { 294.0 } else { 262.0 };
+                let spacer = (ui.available_height() - dock_height).max(8.0);
+                ui.add_space(spacer);
+            }
 
             // Streamlined bottom control dock
             egui::Frame::NONE
@@ -1205,12 +1448,47 @@ impl eframe::App for ChessCoachApp {
                             self.brilliant_shared
                                 .store(self.brilliant_enabled, Ordering::Relaxed);
                         }
-                        if ui
-                            .checkbox(&mut self.caro_kann_enabled, "Caro-Kann")
-                            .changed()
-                        {
-                            self.caro_kann_shared
-                                .store(self.caro_kann_enabled, Ordering::Relaxed);
+                    });
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Opening");
+                        if is_normal_tier {
+                            let active_id = self.opening_prefs.id_for(self.config.player_color);
+                            let label = openings::find_opening(active_id)
+                                .map(|o| {
+                                    if o.id == OPENING_NONE_ID {
+                                        o.name.to_string()
+                                    } else {
+                                        format!("{} ({})", o.name, o.eco)
+                                    }
+                                })
+                                .unwrap_or_else(|| "Engine Best".to_string());
+                            if ui
+                                .selectable_label(self.show_opening_search, label)
+                                .on_hover_text("Click to search & choose openings")
+                                .clicked()
+                            {
+                                self.show_opening_search = !self.show_opening_search;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .button(if self.show_opening_search {
+                                        "Hide"
+                                    } else {
+                                        "Search"
+                                    })
+                                    .clicked()
+                                {
+                                    self.show_opening_search = !self.show_opening_search;
+                                }
+                            });
+                        } else {
+                            let locked_btn = ui.add_enabled(
+                                false,
+                                egui::Button::new("Engine Best (Normal Only)"),
+                            );
+                            locked_btn.on_disabled_hover_text("Normal tier required");
                         }
                     });
 
@@ -1349,7 +1627,7 @@ pub fn run_gui() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: ViewportBuilder::default()
             .with_title("Glockyton External Chess.com")
-            .with_inner_size([355.0, 445.0])
+            .with_inner_size([365.0, 500.0])
             .with_resizable(true),
         ..Default::default()
     };
@@ -1381,7 +1659,7 @@ fn handle_settled_fen(
     applied_elo: u16,
     movetime_shared: &Arc<AtomicU16>,
     max_movetime_shared: &Arc<AtomicU16>,
-    caro_kann_shared: &Arc<AtomicBool>,
+    opening_shared: &Arc<Mutex<OpeningRuntimeConfig>>,
     stop_flag: &Arc<AtomicBool>,
     overlay_state: &Arc<Mutex<OverlayState>>,
     ctx: &egui::Context,
@@ -1410,17 +1688,31 @@ fn handle_settled_fen(
         return;
     }
 
-    if caro_kann_shared.load(Ordering::Relaxed) {
-        if let Some(book_mv) = caro_kann_book_move(&fen, player_color) {
-            if let Ok(mut st) = overlay_state.lock() {
-                st.best_move = Some(book_mv.to_string());
-                st.evaluation = None;
-                st.status = format!("Caro-Kann: {}", book_mv);
-            }
-            ctx.request_repaint();
-            ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
-            return;
+    let book_choice = opening_shared.lock().ok().and_then(|guard| {
+        if !guard.allow_openings {
+            return None;
         }
+        let active_id = match player_color {
+            PlayerColor::White => guard.white_opening_id.as_str(),
+            PlayerColor::Black => guard.black_opening_id.as_str(),
+        };
+        openings::book_move_for_opening(active_id, &fen, player_color).map(|mv| {
+            let name = openings::find_opening(active_id)
+                .map(|o| o.name)
+                .unwrap_or("Book");
+            (name, mv)
+        })
+    });
+
+    if let Some((opening_name, book_mv)) = book_choice {
+        if let Ok(mut st) = overlay_state.lock() {
+            st.best_move = Some(book_mv.to_string());
+            st.evaluation = None;
+            st.status = format!("{}: {}", opening_name, book_mv);
+        }
+        ctx.request_repaint();
+        ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
+        return;
     }
 
     let movetime_ms = movetime_shared

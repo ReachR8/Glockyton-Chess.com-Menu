@@ -4,6 +4,7 @@ mod analyzer;
 mod engine;
 mod gui;
 mod license;
+mod openings;
 mod vision;
 
 use analyzer::MoveAnalyzer;

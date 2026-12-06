@@ -51,7 +51,12 @@ impl VisionConfig {
     /// Loads configuration from `config.json` (or a custom path).
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn Error>> {
         let content = fs::read_to_string(path)?;
-        let config = serde_json::from_str(&content)?;
+        let config: Self = serde_json::from_str(&content)?;
+        if !(64..=8192).contains(&config.board_region.width)
+            || !(64..=8192).contains(&config.board_region.height)
+        {
+            return Err("board region dimensions out of valid range (64..=8192)".into());
+        }
         Ok(config)
     }
 
@@ -188,8 +193,8 @@ impl SquareLabel {
 
 /// Captures the configured screen bounding box using `xcap`.
 pub fn capture_board_region(region: &BoardRegion) -> Result<RgbaImage, Box<dyn Error>> {
-    if region.width == 0 || region.height == 0 {
-        return Err("board region width and height must be greater than zero".into());
+    if !(64..=8192).contains(&region.width) || !(64..=8192).contains(&region.height) {
+        return Err("board region width and height must be within 64..=8192".into());
     }
 
     let monitor = Monitor::from_point(region.x, region.y)?;
@@ -1135,8 +1140,8 @@ impl BoardTracker {
 
     fn capture_board_fast(&mut self) -> Result<RgbaImage, Box<dyn Error>> {
         let region = &self.config.board_region;
-        if region.width == 0 || region.height == 0 {
-            return Err("board region width and height must be greater than zero".into());
+        if !(64..=8192).contains(&region.width) || !(64..=8192).contains(&region.height) {
+            return Err("board region width and height must be within 64..=8192".into());
         }
 
         if let Some((ref monitor, local_x, local_y)) = self.cached_monitor {
@@ -1271,12 +1276,14 @@ fn square_pixels_match(
     let a_raw = a.as_raw();
     let b_raw = b.as_raw();
 
+    let max_w = a.width().min(b.width());
+    let max_h = a.height().min(b.height());
     let pad_x = w / 10;
     let pad_y = h / 10;
-    let x_start = x0 + pad_x;
-    let x_end = (x0 + w).saturating_sub(pad_x).max(x_start + 1);
-    let y_start = y0 + pad_y;
-    let y_end = (y0 + h).saturating_sub(pad_y).max(y_start + 1);
+    let x_start = x0.min(max_w) + pad_x;
+    let x_end = (x0 + w).min(max_w).saturating_sub(pad_x).max(x_start);
+    let y_start = y0.min(max_h) + pad_y;
+    let y_end = (y0 + h).min(max_h).saturating_sub(pad_y).max(y_start);
 
     let mut y = y_start;
     while y < y_end {

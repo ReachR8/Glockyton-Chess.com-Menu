@@ -54,11 +54,19 @@ impl StockfishEngine {
 
     /// Spawns the Stockfish executable from a custom path with piped stdin and stdout.
     pub fn spawn_from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let mut child = Command::new(path.as_ref())
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new(path.as_ref());
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn()?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "failed to open Stockfish stdin")
@@ -189,6 +197,12 @@ impl StockfishEngine {
     where
         F: FnMut(u8, &str, Option<EvalScore>),
     {
+        if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid FEN string",
+            ));
+        }
         self.send_command(&format!("position fen {}", fen))?;
         self.send_command(go_cmd)?;
 

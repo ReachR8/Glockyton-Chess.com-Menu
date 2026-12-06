@@ -3,6 +3,7 @@ use crate::engine::{EvalScore, MAX_ELO, MIN_ELO, StockfishEngine};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
+    resolve_asset_path, resolve_writable_path,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, TextureHandle,
@@ -66,7 +67,7 @@ pub struct ChessCoachApp {
 
 impl Default for ChessCoachApp {
     fn default() -> Self {
-        let config = VisionConfig::load(DEFAULT_CONFIG_PATH).unwrap_or(VisionConfig {
+        let config = VisionConfig::load(resolve_writable_path(DEFAULT_CONFIG_PATH)).unwrap_or(VisionConfig {
             board_region: BoardRegion {
                 x: 200,
                 y: 150,
@@ -113,13 +114,13 @@ impl ChessCoachApp {
         }
 
         let config = self.config;
-        let _ = config.save(DEFAULT_CONFIG_PATH);
+        let _ = config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
 
-        let templates = match TemplateSet::load(DEFAULT_TEMPLATES_DIR) {
+        let templates = match TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR)) {
             Ok(t) => t,
-            Err(err) => {
+            Err(_) => {
                 if let Ok(mut st) = self.overlay_state.lock() {
-                    st.status = format!("Load templates failed: {} (click Calibrate Board first)", err);
+                    st.status = "Missing piece templates in assets/templates (extract full ZIP or click Capture Templates).".to_string();
                 }
                 return;
             }
@@ -147,7 +148,10 @@ impl ChessCoachApp {
                 Ok(sf) => sf,
                 Err(err) => {
                     if let Ok(mut st) = overlay_state.lock() {
-                        st.status = format!("Failed to spawn Stockfish: {}", err);
+                        st.status = format!(
+                            "Missing assets/stockfish/stockfish.exe — extract the full ZIP folder ({})",
+                            err
+                        );
                     }
                     ctx_clone.request_repaint();
                     return;
@@ -558,7 +562,7 @@ impl ChessCoachApp {
             self.snip_backdrop = None;
             self.snip_start = None;
             self.snip_current = None;
-            let save_res = self.config.save(DEFAULT_CONFIG_PATH);
+            let save_res = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
             if let Ok(mut st) = self.overlay_state.lock() {
                 st.status = match save_res {
                     Ok(()) => format!(
@@ -775,8 +779,13 @@ impl eframe::App for ChessCoachApp {
                 self.pending_calibrate_at = None;
                 let result = self
                     .config
-                    .save(DEFAULT_CONFIG_PATH)
-                    .and_then(|_| calibrate_starting_position(&self.config, DEFAULT_TEMPLATES_DIR));
+                    .save(resolve_writable_path(DEFAULT_CONFIG_PATH))
+                    .and_then(|_| {
+                        calibrate_starting_position(
+                            &self.config,
+                            resolve_writable_path(DEFAULT_TEMPLATES_DIR),
+                        )
+                    });
                 if let Ok(mut st) = self.overlay_state.lock() {
                     st.status = match result {
                         Ok(()) => "Calibrated & saved templates!".to_string(),
@@ -911,7 +920,7 @@ impl eframe::App for ChessCoachApp {
                             match auto_detect_board() {
                                 Ok(region) => {
                                     self.config.board_region = region;
-                                    let _ = self.config.save(DEFAULT_CONFIG_PATH);
+                                    let _ = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
                                     if let Ok(mut st) = self.overlay_state.lock() {
                                         st.status = format!(
                                             "Detected: {}x{} at {},{}",

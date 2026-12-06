@@ -5,11 +5,43 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use xcap::Monitor;
 
 pub const DEFAULT_CONFIG_PATH: &str = "config.json";
 pub const DEFAULT_TEMPLATES_DIR: &str = "./assets/templates";
+
+/// Returns the directory containing the running executable, if available.
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Resolves a read-only asset path relative to the executable directory first,
+/// falling back to the current working directory during development.
+pub fn resolve_asset_path(rel: &str) -> PathBuf {
+    let clean = rel.strip_prefix("./").unwrap_or(rel);
+    if let Some(dir) = exe_dir() {
+        let candidate = dir.join(clean);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(rel)
+}
+
+/// Resolves a writable config/template path next to the executable when running
+/// in a portable bundle (where `assets/` sits beside the `.exe`), otherwise CWD.
+pub fn resolve_writable_path(rel: &str) -> PathBuf {
+    let clean = rel.strip_prefix("./").unwrap_or(rel);
+    if let Some(dir) = exe_dir() {
+        if dir.join("assets").is_dir() {
+            return dir.join(clean);
+        }
+    }
+    PathBuf::from(rel)
+}
 const TEMPLATE_SIZE: u32 = 64;
 const MATCH_SIZE: usize = 32;
 const BG_TOLERANCE: u16 = 34;
@@ -1519,6 +1551,17 @@ mod tests {
         assert_eq!(
             gs.update_and_format_fen(after_ke1, PlayerColor::White),
             "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w kq - 0 1"
+        );
+    }
+
+    #[test]
+    fn test_resolve_paths_fallback() {
+        assert!(exe_dir().is_some());
+        let asset = resolve_asset_path("./assets/stockfish/stockfish.exe");
+        assert!(!asset.as_os_str().is_empty());
+        assert_eq!(
+            resolve_writable_path("config.json"),
+            PathBuf::from("config.json")
         );
     }
 }

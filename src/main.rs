@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod analyzer;
 mod engine;
 mod gui;
@@ -11,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 use vision::{
     BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, TemplateSet, VisionConfig,
-    calibrate_starting_position,
+    calibrate_starting_position, resolve_asset_path, resolve_writable_path,
 };
 
 const STARTING_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -33,31 +35,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             gui::run_gui().map_err(|e| format!("eframe error: {}", e))?;
         }
         "configure" => {
-            let config = VisionConfig::configure_interactive(DEFAULT_CONFIG_PATH)?;
-            println!("Saved configuration to {}: {:?}", DEFAULT_CONFIG_PATH, config);
+            let config_path = resolve_writable_path(DEFAULT_CONFIG_PATH);
+            let config = VisionConfig::configure_interactive(&config_path)?;
+            println!("Saved configuration to {}: {:?}", config_path.display(), config);
         }
         "calibrate" => {
-            let config = VisionConfig::load(DEFAULT_CONFIG_PATH)?;
-            calibrate_starting_position(&config, DEFAULT_TEMPLATES_DIR)?;
+            let config_path = resolve_writable_path(DEFAULT_CONFIG_PATH);
+            let templates_dir = resolve_writable_path(DEFAULT_TEMPLATES_DIR);
+            let config = VisionConfig::load(&config_path)?;
+            calibrate_starting_position(&config, &templates_dir)?;
             println!(
                 "Saved starting-position templates to {}",
-                DEFAULT_TEMPLATES_DIR
+                templates_dir.display()
             );
         }
         "calibrate-image" => {
             let img_path = args.get(2).ok_or("Usage: cargo run -- calibrate-image <path>")?;
+            let templates_dir = resolve_writable_path(DEFAULT_TEMPLATES_DIR);
             let img = image::open(img_path)?.to_rgba8();
-            vision::calibrate_from_image(&img, vision::PlayerColor::White, DEFAULT_TEMPLATES_DIR)?;
-            let templates = TemplateSet::load(DEFAULT_TEMPLATES_DIR)?;
+            vision::calibrate_from_image(&img, vision::PlayerColor::White, &templates_dir)?;
+            let templates = TemplateSet::load(&templates_dir)?;
             let squares = vision::slice_into_squares(&img);
             let grid = templates.classify_board(&squares);
             let fen = vision::board_to_fen(&grid, vision::PlayerColor::White, vision::PlayerColor::White);
-            println!("Saved templates from {} to {}", img_path, DEFAULT_TEMPLATES_DIR);
+            println!("Saved templates from {} to {}", img_path, templates_dir.display());
             println!("Verified FEN: {}", fen);
         }
         "watch" => {
-            let config = VisionConfig::load(DEFAULT_CONFIG_PATH)?;
-            let templates = TemplateSet::load(DEFAULT_TEMPLATES_DIR)?;
+            let config = VisionConfig::load(resolve_writable_path(DEFAULT_CONFIG_PATH))?;
+            let templates = TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR))?;
             let mut tracker = BoardTracker::new(config, templates);
             let mut analyzer = MoveAnalyzer::new(config.player_color);
 
@@ -104,7 +110,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_stockfish_test() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Spawning Stockfish from {}...", DEFAULT_STOCKFISH_PATH);
+    println!(
+        "Spawning Stockfish from {}...",
+        resolve_asset_path(DEFAULT_STOCKFISH_PATH).display()
+    );
     let mut stockfish = StockfishEngine::spawn()?;
 
     stockfish.init_uci()?;

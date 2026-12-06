@@ -49,7 +49,7 @@ pub struct StockfishEngine {
 impl StockfishEngine {
     /// Spawns the Stockfish executable at `./assets/stockfish/stockfish.exe`.
     pub fn spawn() -> io::Result<Self> {
-        Self::spawn_from_path(DEFAULT_STOCKFISH_PATH)
+        Self::spawn_from_path(crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH))
     }
 
     /// Spawns the Stockfish executable from a custom path with piped stdin and stdout.

@@ -1,0 +1,313 @@
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+pub const DEFAULT_STOCKFISH_PATH: &str = "./assets/stockfish/stockfish.exe";
+pub const MIN_ELO: u16 = 1320;
+pub const MAX_ELO: u16 = 3190;
+
+/// Evaluation score reported by Stockfish in UCI `info` lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalScore {
+    /// Score in centipawns from the side-to-move's perspective.
+    Centipawns(i32),
+    /// Forced mate in `n` moves (positive = engine side mates, negative = engine side gets mated).
+    Mate(i32),
+}
+
+impl fmt::Display for EvalScore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EvalScore::Centipawns(cp) => write!(f, "{:+.2} ({} cp)", *cp as f64 / 100.0, cp),
+            EvalScore::Mate(moves) => write!(f, "Mate in {}", moves),
+        }
+    }
+}
+
+/// Result of analyzing a position with Stockfish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalysisResult {
+    /// Best move returned by `bestmove <move>`.
+    pub best_move: String,
+    /// Latest centipawn or mate evaluation reported before `bestmove`.
+    pub evaluation: Option<EvalScore>,
+    /// First move of the principal variation (`pv`) from the latest `info` line.
+    pub top_candidate_move: Option<String>,
+}
+
+/// Wrapper around a local Stockfish UCI child process.
+pub struct StockfishEngine {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl StockfishEngine {
+    /// Spawns the Stockfish executable at `./assets/stockfish/stockfish.exe`.
+    pub fn spawn() -> io::Result<Self> {
+        Self::spawn_from_path(DEFAULT_STOCKFISH_PATH)
+    }
+
+    /// Spawns the Stockfish executable from a custom path with piped stdin and stdout.
+    pub fn spawn_from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let mut child = Command::new(path.as_ref())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "failed to open Stockfish stdin")
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "failed to open Stockfish stdout")
+        })?;
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    /// Sends a single UCI command line to Stockfish and flushes stdin.
+    fn send_command(&mut self, cmd: &str) -> io::Result<()> {
+        if cmd.contains(['\n', '\r']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UCI command must not contain newline characters",
+            ));
+        }
+        writeln!(self.stdin, "{}", cmd)?;
+        self.stdin.flush()
+    }
+
+    /// Reads lines from Stockfish stdout until a line equals `expected` (trimmed).
+    fn wait_for(&mut self, expected: &str) -> io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = self.stdout.read_line(&mut line)?;
+            if bytes == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("Stockfish exited before sending '{}'", expected),
+                ));
+            }
+            if line.trim() == expected {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn init_uci(&mut self) -> io::Result<()> {
+        self.send_command("uci")?;
+        self.wait_for("uciok")
+    }
+
+    pub fn configure_for_bullet(&mut self) -> io::Result<()> {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 16);
+        self.configure_resources(threads, 128)
+    }
+
+    pub fn configure_resources(&mut self, threads: usize, hash_mb: u32) -> io::Result<()> {
+        let threads = threads.clamp(1, 16);
+        self.send_command(&format!("setoption name Threads value {}", threads))?;
+        self.send_command(&format!("setoption name Hash value {}", hash_mb.max(16)))?;
+        self.send_command("setoption name Move Overhead value 10")?;
+        self.send_command("setoption name Ponder value false")?;
+        self.send_command("isready")?;
+        self.wait_for("readyok")
+    }
+
+    pub fn set_elo(&mut self, rating: u16) -> io::Result<u16> {
+        let clamped = clamp_elo(rating);
+        self.send_command("setoption name UCI_LimitStrength value true")?;
+        self.send_command(&format!("setoption name UCI_Elo value {}", clamped))?;
+        self.send_command("isready")?;
+        self.wait_for("readyok")?;
+        Ok(clamped)
+    }
+
+    pub fn set_limit_strength(&mut self, enabled: bool) -> io::Result<()> {
+        let val = if enabled { "true" } else { "false" };
+        self.send_command(&format!("setoption name UCI_LimitStrength value {}", val))?;
+        self.send_command("isready")?;
+        self.wait_for("readyok")
+    }
+
+    pub fn analyze_fen(&mut self, fen: &str) -> io::Result<AnalysisResult> {
+        self.analyze_with_go(fen, "go movetime 500", |_, _, _| {})
+    }
+
+    #[allow(dead_code)]
+    pub fn analyze_fen_movetime(&mut self, fen: &str, movetime_ms: u64) -> io::Result<AnalysisResult> {
+        self.analyze_with_go(fen, &format!("go movetime {}", movetime_ms.max(10)), |_, _, _| {})
+    }
+
+    pub fn analyze_fen_movetime_streaming<F>(
+        &mut self,
+        fen: &str,
+        movetime_ms: u64,
+        on_pv: F,
+    ) -> io::Result<AnalysisResult>
+    where
+        F: FnMut(u8, &str, Option<EvalScore>),
+    {
+        self.analyze_with_go(fen, &format!("go movetime {}", movetime_ms.max(10)), on_pv)
+    }
+
+    pub fn analyze_fen_depth(&mut self, fen: &str, depth: u8) -> io::Result<AnalysisResult> {
+        self.analyze_with_go(fen, &format!("go depth {}", depth), |_, _, _| {})
+    }
+
+    fn analyze_with_go<F>(
+        &mut self,
+        fen: &str,
+        go_cmd: &str,
+        mut on_pv: F,
+    ) -> io::Result<AnalysisResult>
+    where
+        F: FnMut(u8, &str, Option<EvalScore>),
+    {
+        self.send_command(&format!("position fen {}", fen))?;
+        self.send_command(go_cmd)?;
+
+        let mut evaluation: Option<EvalScore> = None;
+        let mut top_candidate_move: Option<String> = None;
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let bytes = self.stdout.read_line(&mut line)?;
+            if bytes == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Stockfish exited before returning bestmove",
+                ));
+            }
+
+            let trimmed = line.trim();
+            if trimmed.starts_with("info ") {
+                let (depth, score, pv_move) = parse_info_line_full(trimmed);
+                if score.is_some() {
+                    evaluation = score;
+                }
+                if let Some(ref pv) = pv_move {
+                    if let Some(d) = depth {
+                        on_pv(d, pv, evaluation);
+                    }
+                    top_candidate_move = pv_move;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("bestmove ") {
+                let best_move = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("(none)")
+                    .to_string();
+
+                return Ok(AnalysisResult {
+                    best_move,
+                    evaluation,
+                    top_candidate_move,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for StockfishEngine {
+    fn drop(&mut self) {
+        let _ = self.send_command("quit");
+        let _ = self.child.wait();
+    }
+}
+
+/// Clamps an Elo rating to Stockfish's supported range `[1320, 3190]`.
+pub fn clamp_elo(rating: u16) -> u16 {
+    rating.clamp(MIN_ELO, MAX_ELO)
+}
+
+/// Parses a UCI `info` line for `depth <d>`, `score cp/mate <n>`, and the first move after `pv`.
+fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<String>) {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut depth = None;
+    let mut score = None;
+    let mut pv_move = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "depth" if i + 1 < tokens.len() => {
+                if let Ok(d) = tokens[i + 1].parse::<u8>() {
+                    depth = Some(d);
+                }
+                i += 2;
+            }
+            "score" if i + 2 < tokens.len() => {
+                match tokens[i + 1] {
+                    "cp" => {
+                        if let Ok(cp) = tokens[i + 2].parse::<i32>() {
+                            score = Some(EvalScore::Centipawns(cp));
+                        }
+                    }
+                    "mate" => {
+                        if let Ok(m) = tokens[i + 2].parse::<i32>() {
+                            score = Some(EvalScore::Mate(m));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 3;
+            }
+            "pv" if i + 1 < tokens.len() => {
+                pv_move = Some(tokens[i + 1].to_string());
+                break;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    (depth, score, pv_move)
+}
+
+/// Parses a UCI `info` line for `score cp <n>` / `score mate <n>` and the first move after `pv`.
+#[cfg(test)]
+fn parse_info_line(line: &str) -> (Option<EvalScore>, Option<String>) {
+    let (_, score, pv) = parse_info_line_full(line);
+    (score, pv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clamp_elo() {
+        assert_eq!(clamp_elo(800), 1320);
+        assert_eq!(clamp_elo(1500), 1500);
+        assert_eq!(clamp_elo(3500), 3190);
+    }
+
+    #[test]
+    fn test_parse_info_line_cp() {
+        let line = "info depth 14 seldepth 19 multipv 1 score cp 32 nodes 45123 nps 902460 time 50 pv e2e4 e7e5 g1f3";
+        let (score, pv) = parse_info_line(line);
+        assert_eq!(score, Some(EvalScore::Centipawns(32)));
+        assert_eq!(pv.as_deref(), Some("e2e4"));
+    }
+
+    #[test]
+    fn test_parse_info_line_mate() {
+        let line = "info depth 18 score mate 3 pv d1h5 g7g6 h5e5";
+        let (score, pv) = parse_info_line(line);
+        assert_eq!(score, Some(EvalScore::Mate(3)));
+        assert_eq!(pv.as_deref(), Some("d1h5"));
+    }
+}

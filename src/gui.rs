@@ -1,0 +1,1122 @@
+use crate::analyzer::{MoveAnalyzer, infer_uci_move};
+use crate::engine::{EvalScore, MAX_ELO, MIN_ELO, StockfishEngine};
+use crate::vision::{
+    BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, PlayerColor,
+    TemplateSet, VisionConfig, calibrate_starting_position, is_valid_fen,
+};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, TextureHandle,
+    TextureOptions, Vec2, ViewportBuilder, ViewportId,
+};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+};
+use windows::core::w;
+use xcap::Monitor;
+
+const BRILLIANT_DISPLAY_DURATION: Duration = Duration::from_secs(3);
+const DEFAULT_BULLET_MOVETIME_MS: u16 = 50;
+const MIN_MOVETIME_MS: u16 = 15;
+const MAX_MOVETIME_MS: u16 = 500;
+
+#[derive(Default)]
+struct OverlayState {
+    best_move: Option<String>,
+    evaluation: Option<EvalScore>,
+    brilliant_dest_square: Option<String>,
+    brilliant_until: Option<Instant>,
+    status: String,
+}
+
+struct SnipBackdrop {
+    texture: TextureHandle,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+}
+
+pub struct ChessCoachApp {
+    elo: u16,
+    elo_shared: Arc<AtomicU16>,
+    movetime_ms: u16,
+    movetime_shared: Arc<AtomicU16>,
+    brilliant_enabled: bool,
+    brilliant_shared: Arc<AtomicBool>,
+    config: VisionConfig,
+    watching: bool,
+    show_overlay: bool,
+    overlay_excluded_from_capture: bool,
+    calibrating: bool,
+    snip_backdrop: Option<SnipBackdrop>,
+    snip_start: Option<Pos2>,
+    snip_current: Option<Pos2>,
+    pending_calibrate_at: Option<Instant>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    overlay_state: Arc<Mutex<OverlayState>>,
+}
+
+impl Default for ChessCoachApp {
+    fn default() -> Self {
+        let config = VisionConfig::load(DEFAULT_CONFIG_PATH).unwrap_or(VisionConfig {
+            board_region: BoardRegion {
+                x: 200,
+                y: 150,
+                width: 640,
+                height: 640,
+            },
+            player_color: PlayerColor::White,
+        });
+
+        let initial_elo = 1500;
+        let initial_movetime = DEFAULT_BULLET_MOVETIME_MS;
+        Self {
+            elo: initial_elo,
+            elo_shared: Arc::new(AtomicU16::new(initial_elo)),
+            movetime_ms: initial_movetime,
+            movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
+            brilliant_enabled: false,
+            brilliant_shared: Arc::new(AtomicBool::new(false)),
+            config,
+            watching: false,
+            show_overlay: false,
+            overlay_excluded_from_capture: false,
+            calibrating: false,
+            snip_backdrop: None,
+            snip_start: None,
+            snip_current: None,
+            pending_calibrate_at: None,
+            stop_flag: None,
+            overlay_state: Arc::new(Mutex::new(OverlayState {
+                status: "Ready".to_string(),
+                ..Default::default()
+            })),
+        }
+    }
+}
+
+impl ChessCoachApp {
+    fn start_watching(&mut self, ctx: &egui::Context) {
+        if self.watching {
+            return;
+        }
+
+        let config = self.config;
+        let _ = config.save(DEFAULT_CONFIG_PATH);
+
+        let templates = match TemplateSet::load(DEFAULT_TEMPLATES_DIR) {
+            Ok(t) => t,
+            Err(err) => {
+                if let Ok(mut st) = self.overlay_state.lock() {
+                    st.status = format!("Load templates failed: {} (click Calibrate Board first)", err);
+                }
+                return;
+            }
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let elo_shared = Arc::clone(&self.elo_shared);
+        let movetime_shared = Arc::clone(&self.movetime_shared);
+        let brilliant_shared = Arc::clone(&self.brilliant_shared);
+        let overlay_state = Arc::clone(&self.overlay_state);
+        let ctx_clone = ctx.clone();
+
+        self.stop_flag = Some(stop_flag);
+        self.watching = true;
+        self.show_overlay = true;
+
+        if let Ok(mut st) = self.overlay_state.lock() {
+            st.status = "Watching board (Bullet mode)...".to_string();
+        }
+
+        thread::spawn(move || {
+            let mut stockfish = match StockfishEngine::spawn() {
+                Ok(sf) => sf,
+                Err(err) => {
+                    if let Ok(mut st) = overlay_state.lock() {
+                        st.status = format!("Failed to spawn Stockfish: {}", err);
+                    }
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            if let Err(err) = stockfish.init_uci() {
+                if let Ok(mut st) = overlay_state.lock() {
+                    st.status = format!("UCI init error: {}", err);
+                }
+                ctx_clone.request_repaint();
+                return;
+            }
+
+            let _ = stockfish.configure_for_bullet();
+            let mut applied_elo = elo_shared.load(Ordering::Relaxed);
+            let _ = stockfish.set_elo(applied_elo);
+
+            // Dedicated non-blocking worker for Brilliant Move analysis so depth-16 searches never delay bullet arrows
+            let (brilliant_tx, brilliant_rx) = mpsc::channel::<String>();
+            let brilliant_stop = Arc::clone(&stop_clone);
+            let brilliant_enabled_worker = Arc::clone(&brilliant_shared);
+            let brilliant_overlay = Arc::clone(&overlay_state);
+            let brilliant_ctx = ctx_clone.clone();
+            let player_color = config.player_color;
+
+            thread::spawn(move || {
+                let mut analyzer = MoveAnalyzer::new(player_color);
+                let mut bg_stockfish: Option<StockfishEngine> = None;
+
+                while let Ok(mut fen) = brilliant_rx.recv() {
+                    if brilliant_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Drain queued FENs so we always evaluate the latest board state
+                    while let Ok(newer) = brilliant_rx.try_recv() {
+                        fen = newer;
+                    }
+
+                    if !brilliant_enabled_worker.load(Ordering::Relaxed) {
+                        analyzer.sync_fen(&fen);
+                        continue;
+                    }
+
+                    if bg_stockfish.is_none() {
+                        if let Ok(mut sf) = StockfishEngine::spawn() {
+                            if sf.init_uci().is_ok() {
+                                let _ = sf.configure_resources(2, 64);
+                                bg_stockfish = Some(sf);
+                            }
+                        }
+                    }
+
+                    if let Some(ref mut sf) = bg_stockfish {
+                        if let Ok(Some(move_report)) = analyzer.process_fen(&fen, sf) {
+                            if move_report.is_brilliant {
+                                let dest = move_report
+                                    .played_move
+                                    .as_deref()
+                                    .and_then(|m| m.get(2..4))
+                                    .map(str::to_string);
+                                if let Ok(mut st) = brilliant_overlay.lock() {
+                                    st.brilliant_dest_square = dest;
+                                    st.brilliant_until =
+                                        Some(Instant::now() + BRILLIANT_DISPLAY_DURATION);
+                                    st.status = "!! Brilliant Move detected!".to_string();
+                                }
+                                brilliant_ctx.request_repaint();
+                                brilliant_ctx.request_repaint_of(ViewportId::from_hash_of(
+                                    "chess_board_overlay",
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut tracker = BoardTracker::new(config, templates);
+            let mut last_valid_fen: Option<String> = None;
+            let mut pending_fen: Option<String> = None;
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                let desired_elo = elo_shared.load(Ordering::Relaxed);
+                if desired_elo != applied_elo {
+                    if let Ok(clamped) = stockfish.set_elo(desired_elo) {
+                        applied_elo = clamped;
+                    }
+                }
+
+                match tracker.capture_fen_fast(config.player_color) {
+                    Ok(None) => {
+                        // Pixel buffer unchanged — zero classification needed
+                        if let Some(pending) = pending_fen.take() {
+                            // Board settled on `pending`! Proceed immediately
+                            if last_valid_fen.as_deref() != Some(pending.as_str()) {
+                                handle_settled_fen(
+                                    pending,
+                                    config.player_color,
+                                    &mut last_valid_fen,
+                                    &brilliant_tx,
+                                    &mut stockfish,
+                                    applied_elo,
+                                    &movetime_shared,
+                                    &overlay_state,
+                                    &ctx_clone,
+                                );
+                                continue;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(Some(fen)) => {
+                        if !is_valid_fen(&fen) {
+                            pending_fen = None;
+                            if let Ok(mut st) = overlay_state.lock() {
+                                st.status = format!("Invalid FEN: {}", fen);
+                            }
+                            ctx_clone.request_repaint();
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+
+                        if last_valid_fen.as_deref() == Some(fen.as_str()) {
+                            pending_fen = None;
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+
+                        // Wait 15ms once for animation settling; next identical frame triggers immediately
+                        if pending_fen.as_deref() != Some(fen.as_str()) {
+                            pending_fen = Some(fen);
+                            thread::sleep(Duration::from_millis(15));
+                            continue;
+                        }
+                        pending_fen = None;
+
+                        handle_settled_fen(
+                            fen,
+                            config.player_color,
+                            &mut last_valid_fen,
+                            &brilliant_tx,
+                            &mut stockfish,
+                            applied_elo,
+                            &movetime_shared,
+                            &overlay_state,
+                            &ctx_clone,
+                        );
+                    }
+                    Err(err) => {
+                        if let Ok(mut st) = overlay_state.lock() {
+                            st.status = format!("Capture error: {}", err);
+                        }
+                        ctx_clone.request_repaint();
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
+            }
+        });
+    }
+
+    fn stop_watching(&mut self) {
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.watching = false;
+        self.show_overlay = false;
+        self.overlay_excluded_from_capture = false;
+        if let Ok(mut st) = self.overlay_state.lock() {
+            st.status = "Stopped watching.".to_string();
+        }
+    }
+
+    fn begin_snip_calibration(&mut self, ctx: &egui::Context) {
+        self.stop_watching();
+
+        let ppp = ctx.pixels_per_point();
+        let window_center = ctx.input(|i| i.viewport().outer_rect).map(|r| {
+            let c = r.center();
+            ((c.x * ppp).round() as i32, (c.y * ppp).round() as i32)
+        });
+
+        let capture_res = (|| -> Result<SnipBackdrop, Box<dyn std::error::Error>> {
+            let monitor = if let Some((cx, cy)) = window_center {
+                Monitor::from_point(cx, cy).ok()
+            } else {
+                None
+            };
+            let monitor = match monitor {
+                Some(m) => m,
+                None => {
+                    let monitors = Monitor::all()?;
+                    monitors
+                        .into_iter()
+                        .find(|m| m.is_primary().unwrap_or(false))
+                        .or_else(|| Monitor::all().ok().and_then(|v| v.into_iter().next()))
+                        .ok_or("no monitor found")?
+                }
+            };
+
+            let mon_x = monitor.x()?;
+            let mon_y = monitor.y()?;
+            let img = monitor.capture_image()?;
+            let mon_w = img.width();
+            let mon_h = img.height();
+
+            let color_image = ColorImage::from_rgba_unmultiplied(
+                [mon_w as usize, mon_h as usize],
+                img.as_raw(),
+            );
+            let texture = ctx.load_texture("snip_backdrop", color_image, TextureOptions::LINEAR);
+
+            Ok(SnipBackdrop {
+                texture,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+            })
+        })();
+
+        match capture_res {
+            Ok(backdrop) => {
+                self.snip_backdrop = Some(backdrop);
+                self.calibrating = true;
+                self.snip_start = None;
+                self.snip_current = None;
+            }
+            Err(err) => {
+                if let Ok(mut st) = self.overlay_state.lock() {
+                    st.status = format!("Failed to capture screen for calibration: {}", err);
+                }
+            }
+        }
+    }
+
+    fn render_snip_calibrator(&mut self, ctx: &egui::Context) {
+        let Some(ref backdrop) = self.snip_backdrop else {
+            self.calibrating = false;
+            return;
+        };
+        let tex_id = backdrop.texture.id();
+        let mon_x = backdrop.mon_x;
+        let mon_y = backdrop.mon_y;
+        let mon_w = backdrop.mon_w;
+        let mon_h = backdrop.mon_h;
+
+        let ppp = ctx.pixels_per_point();
+        let snip_id = ViewportId::from_hash_of("chess_snip_calibrator");
+        let builder = ViewportBuilder::default()
+            .with_title("Select Chessboard")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_position(Pos2::new(mon_x as f32 / ppp, mon_y as f32 / ppp))
+            .with_inner_size(Vec2::new(mon_w as f32 / ppp, mon_h as f32 / ppp));
+
+        let mut finished_region: Option<BoardRegion> = None;
+        let mut cancelled = false;
+
+        ctx.show_viewport_immediate(snip_id, builder, |snip_ui, _class| {
+            let snip_ctx = snip_ui.ctx().clone();
+            if snip_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.secondary_clicked())
+            {
+                cancelled = true;
+            }
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(snip_ui, |ui| {
+                    let screen_rect = ui.max_rect();
+                    let response =
+                        ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+
+                    let painter = ui.painter();
+                    let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    // Draw frozen screenshot of the desktop
+                    painter.image(tex_id, screen_rect, full_uv, Color32::WHITE);
+                    // Dim the entire screenshot like Windows Snipping Tool
+                    painter.rect_filled(
+                        screen_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                    );
+
+                    // Top instruction banner
+                    let banner_rect = Rect::from_center_size(
+                        Pos2::new(screen_rect.center().x, screen_rect.top() + 36.0),
+                        Vec2::new(430.0, 36.0),
+                    );
+                    painter.rect_filled(
+                        banner_rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(20, 20, 25, 225),
+                    );
+                    painter.text(
+                        banner_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Drag a box around the 8x8 chessboard (Esc to cancel)",
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+
+                    if response.drag_started() {
+                        self.snip_start = response.interact_pointer_pos();
+                        self.snip_current = self.snip_start;
+                    }
+                    if response.dragged() {
+                        self.snip_current = response.interact_pointer_pos();
+                    }
+
+                    if let (Some(start), Some(curr)) = (self.snip_start, self.snip_current) {
+                        let sel = Rect::from_two_pos(start, curr).intersect(screen_rect);
+                        if sel.width() > 1.0 && sel.height() > 1.0 {
+                            // Draw bright untinted cutout of the screenshot inside the selection
+                            let u0 = (sel.left() - screen_rect.left()) / screen_rect.width();
+                            let v0 = (sel.top() - screen_rect.top()) / screen_rect.height();
+                            let u1 = (sel.right() - screen_rect.left()) / screen_rect.width();
+                            let v1 = (sel.bottom() - screen_rect.top()) / screen_rect.height();
+                            let sel_uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
+                            painter.image(tex_id, sel, sel_uv, Color32::WHITE);
+
+                            // Green border + 8x8 alignment grid
+                            painter.rect_stroke(
+                                sel,
+                                CornerRadius::ZERO,
+                                Stroke::new(2.5, Color32::from_rgb(46, 204, 113)),
+                                egui::StrokeKind::Outside,
+                            );
+
+                            let grid_color = Color32::from_rgba_unmultiplied(46, 204, 113, 140);
+                            for i in 1..8 {
+                                let t = i as f32 / 8.0;
+                                let x = sel.left() + sel.width() * t;
+                                let y = sel.top() + sel.height() * t;
+                                painter.line_segment(
+                                    [Pos2::new(x, sel.top()), Pos2::new(x, sel.bottom())],
+                                    Stroke::new(1.0, grid_color),
+                                );
+                                painter.line_segment(
+                                    [Pos2::new(sel.left(), y), Pos2::new(sel.right(), y)],
+                                    Stroke::new(1.0, grid_color),
+                                );
+                            }
+
+                            if response.drag_stopped() {
+                                let px_x = mon_x + (u0 * mon_w as f32).round() as i32;
+                                let px_y = mon_y + (v0 * mon_h as f32).round() as i32;
+                                let px_w = ((u1 - u0) * mon_w as f32).round() as u32;
+                                let px_h = ((v1 - v0) * mon_h as f32).round() as u32;
+                                if px_w >= 64 && px_h >= 64 {
+                                    finished_region = Some(BoardRegion {
+                                        x: px_x,
+                                        y: px_y,
+                                        width: px_w,
+                                        height: px_h,
+                                    });
+                                } else {
+                                    cancelled = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Always draw a crisp custom crosshair at the pointer position
+                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                        let guide = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+                        painter.line_segment(
+                            [Pos2::new(pos.x, screen_rect.top()), Pos2::new(pos.x, screen_rect.bottom())],
+                            Stroke::new(1.0, guide),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(screen_rect.left(), pos.y), Pos2::new(screen_rect.right(), pos.y)],
+                            Stroke::new(1.0, guide),
+                        );
+                        let arm = 12.0;
+                        painter.line_segment(
+                            [Pos2::new(pos.x - arm, pos.y), Pos2::new(pos.x + arm, pos.y)],
+                            Stroke::new(2.0, Color32::from_rgb(46, 204, 113)),
+                        );
+                        painter.line_segment(
+                            [Pos2::new(pos.x, pos.y - arm), Pos2::new(pos.x, pos.y + arm)],
+                            Stroke::new(2.0, Color32::from_rgb(46, 204, 113)),
+                        );
+                    }
+                });
+        });
+
+        if let Some(region) = finished_region {
+            self.config.board_region = region;
+            self.calibrating = false;
+            self.snip_backdrop = None;
+            self.snip_start = None;
+            self.snip_current = None;
+            let save_res = self.config.save(DEFAULT_CONFIG_PATH);
+            if let Ok(mut st) = self.overlay_state.lock() {
+                st.status = match save_res {
+                    Ok(()) => format!(
+                        "Board area saved ({}x{} at {},{}). Click Start Watching!",
+                        region.width, region.height, region.x, region.y
+                    ),
+                    Err(err) => format!("Failed to save config: {}", err),
+                };
+            }
+            ctx.request_repaint();
+        } else if cancelled {
+            self.calibrating = false;
+            self.snip_backdrop = None;
+            self.snip_start = None;
+            self.snip_current = None;
+            if let Ok(mut st) = self.overlay_state.lock() {
+                st.status = "Calibration cancelled.".to_string();
+            }
+        }
+    }
+
+    fn render_overlay(&mut self, ctx: &egui::Context) {
+        let region = self.config.board_region;
+        let player_color = self.config.player_color;
+        let ppp = ctx.pixels_per_point();
+        let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
+
+        let builder = ViewportBuilder::default()
+            .with_title("Chess Overlay")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_mouse_passthrough(true)
+            .with_taskbar(false)
+            .with_position(Pos2::new(region.x as f32 / ppp, region.y as f32 / ppp))
+            .with_inner_size(Vec2::new(
+                (region.width.max(64) as f32) / ppp,
+                (region.height.max(64) as f32) / ppp,
+            ));
+
+        ctx.show_viewport_immediate(overlay_id, builder, |overlay_ui, _class| {
+            if !self.overlay_excluded_from_capture {
+                unsafe {
+                    if let Ok(hwnd) = FindWindowW(None, w!("Chess Overlay")) {
+                        if !hwnd.is_invalid()
+                            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+                        {
+                            self.overlay_excluded_from_capture = true;
+                        }
+                    }
+                }
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(overlay_ui, |ui| {
+                    let rect = ui.max_rect();
+                    let painter = ui.painter();
+
+                    let (best_move, brilliant_dest, brilliant_active) = {
+                        let Ok(st) = self.overlay_state.lock() else {
+                            return;
+                        };
+                        let active = st
+                            .brilliant_until
+                            .is_some_and(|until| Instant::now() < until);
+                        (
+                            st.best_move.clone(),
+                            st.brilliant_dest_square.clone(),
+                            active,
+                        )
+                    };
+
+                    // Draw translucent green arrow for Stockfish's best move
+                    if let Some(ref uci) = best_move {
+                        if let Some(((fr, fc), (tr, tc))) = parse_uci_move_coords(uci, player_color)
+                        {
+                            let from = square_center(rect, fr, fc);
+                            let to = square_center(rect, tr, tc);
+                            draw_move_arrow(
+                                painter,
+                                from,
+                                to,
+                                Color32::from_rgba_unmultiplied(46, 204, 113, 210),
+                            );
+
+                            // If this is a pawn promotion (e.g. e7e8q), draw a label above the arrow
+                            if let Some(promo_label) = promotion_label(uci) {
+                                let mid = Pos2::new((from.x + to.x) * 0.5, from.y.min(to.y) - 24.0);
+                                let badge_size = Vec2::new(146.0, 26.0);
+                                let clamped_x = mid
+                                    .x
+                                    .clamp(rect.left() + badge_size.x * 0.5 + 4.0, rect.right() - badge_size.x * 0.5 - 4.0);
+                                let clamped_y = mid
+                                    .y
+                                    .clamp(rect.top() + badge_size.y * 0.5 + 4.0, rect.bottom() - badge_size.y * 0.5 - 4.0);
+                                let badge_rect = Rect::from_center_size(
+                                    Pos2::new(clamped_x, clamped_y),
+                                    badge_size,
+                                );
+                                painter.rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgba_unmultiplied(24, 118, 64, 235),
+                                );
+                                painter.rect_stroke(
+                                    badge_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.5, Color32::from_rgb(130, 235, 175)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.text(
+                                    badge_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    promo_label,
+                                    FontId::proportional(14.0),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                    }
+
+                    // Draw cyan Brilliant Move highlight and badge for 3 seconds
+                    if brilliant_active {
+                        if let Some(ref sq) = brilliant_dest {
+                            if let Some((r, c)) = parse_square_coords(sq, player_color) {
+                                let sq_rect = square_rect(rect, r, c);
+                                painter.rect_filled(
+                                    sq_rect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(0, 229, 255, 95),
+                                );
+                                painter.rect_stroke(
+                                    sq_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(3.0, Color32::from_rgb(0, 229, 255)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+
+                        // Cyan "!! Brilliant Move!" badge at top center of the overlay
+                        let badge_size = Vec2::new(190.0, 34.0);
+                        let badge_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.top() + 26.0),
+                            badge_size,
+                        );
+                        painter.rect_filled(
+                            badge_rect,
+                            CornerRadius::same(8),
+                            Color32::from_rgba_unmultiplied(0, 188, 212, 235),
+                        );
+                        painter.rect_stroke(
+                            badge_rect,
+                            CornerRadius::same(8),
+                            Stroke::new(2.0, Color32::from_rgb(178, 255, 255)),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "!! Brilliant Move!",
+                            FontId::proportional(17.0),
+                            Color32::WHITE,
+                        );
+
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    }
+                });
+        });
+    }
+}
+
+impl eframe::App for ChessCoachApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        Color32::TRANSPARENT.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Execute delayed template capture after the snipping overlay has closed
+        if let Some(when) = self.pending_calibrate_at {
+            if Instant::now() >= when {
+                self.pending_calibrate_at = None;
+                let result = self
+                    .config
+                    .save(DEFAULT_CONFIG_PATH)
+                    .and_then(|_| calibrate_starting_position(&self.config, DEFAULT_TEMPLATES_DIR));
+                if let Ok(mut st) = self.overlay_state.lock() {
+                    st.status = match result {
+                        Ok(()) => "Calibrated & saved templates!".to_string(),
+                        Err(err) => format!("Calibration error: {}", err),
+                    };
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+        }
+
+        let panel_frame = egui::Frame::NONE
+            .fill(Color32::from_rgb(12, 14, 18))
+            .inner_margin(egui::Margin::same(14));
+
+        egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+            // Minimalistic header
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Glockyton External Chess.com")
+                        .size(15.0)
+                        .strong()
+                        .color(Color32::from_rgb(242, 245, 250)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (status_tag, tag_color) = if self.watching {
+                        ("LIVE", Color32::from_rgb(72, 219, 132))
+                    } else {
+                        ("IDLE", Color32::from_rgb(155, 165, 180))
+                    };
+                    ui.label(
+                        egui::RichText::new(status_tag)
+                            .size(11.0)
+                            .strong()
+                            .color(tag_color),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+
+            let glass_card = || {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(15, 18, 24, 200))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+            };
+
+            // Engine controls
+            glass_card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Elo");
+                    if ui
+                        .add(egui::Slider::new(&mut self.elo, MIN_ELO..=MAX_ELO))
+                        .changed()
+                    {
+                        self.elo_shared.store(self.elo, Ordering::Relaxed);
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Think ms");
+                    if ui
+                        .add(egui::Slider::new(
+                            &mut self.movetime_ms,
+                            MIN_MOVETIME_MS..=MAX_MOVETIME_MS,
+                        ))
+                        .changed()
+                    {
+                        self.movetime_shared
+                            .store(self.movetime_ms, Ordering::Relaxed);
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    for (label, ms) in [("Bullet", 35u16), ("Blitz", 100u16), ("Rapid", 300u16)] {
+                        let selected = self.movetime_ms == ms;
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.movetime_ms = ms;
+                            self.movetime_shared.store(ms, Ordering::Relaxed);
+                        }
+                    }
+
+                    ui.separator();
+
+                    let mut changed = false;
+                    changed |= ui
+                        .selectable_value(&mut self.config.player_color, PlayerColor::White, "White")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut self.config.player_color, PlayerColor::Black, "Black")
+                        .changed();
+                    if changed {
+                        let _ = self.config.save(DEFAULT_CONFIG_PATH);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Board & overlay controls
+            glass_card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("X");
+                    ui.add(egui::DragValue::new(&mut self.config.board_region.x).speed(2));
+                    ui.label("Y");
+                    ui.add(egui::DragValue::new(&mut self.config.board_region.y).speed(2));
+                    ui.label("W");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.board_region.width)
+                            .range(64..=4096)
+                            .speed(2),
+                    );
+                    ui.label("H");
+                    ui.add(
+                        egui::DragValue::new(&mut self.config.board_region.height)
+                            .range(64..=4096)
+                            .speed(2),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Snip Board").clicked() {
+                        self.begin_snip_calibration(&ctx);
+                    }
+                    if ui.button("Capture Templates").clicked() {
+                        self.stop_watching();
+                        self.pending_calibrate_at = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                    ui.checkbox(&mut self.show_overlay, "Overlay");
+                    if ui
+                        .checkbox(&mut self.brilliant_enabled, "Brilliant")
+                        .changed()
+                    {
+                        self.brilliant_shared
+                            .store(self.brilliant_enabled, Ordering::Relaxed);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            let (btn_text, btn_fill) = if self.watching {
+                ("Stop", Color32::from_rgba_unmultiplied(195, 60, 60, 225))
+            } else {
+                ("Start", Color32::from_rgba_unmultiplied(40, 165, 95, 225))
+            };
+            let action_btn = egui::Button::new(
+                egui::RichText::new(btn_text)
+                    .size(13.5)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(btn_fill)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(ui.available_width(), 30.0));
+
+            if ui.add(action_btn).clicked() {
+                if self.watching {
+                    self.stop_watching();
+                } else {
+                    self.start_watching(&ctx);
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // Minimal readout
+            glass_card().show(ui, |ui| {
+                if let Ok(st) = self.overlay_state.lock() {
+                    ui.horizontal(|ui| {
+                        let mv_str = st.best_move.as_deref().unwrap_or("-");
+                        ui.label(
+                            egui::RichText::new(format!("Best: {}", mv_str))
+                                .size(14.5)
+                                .strong()
+                                .color(Color32::from_rgb(72, 219, 132)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(eval) = st.evaluation {
+                                ui.label(
+                                    egui::RichText::new(format!("{}", eval))
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(210, 218, 230)),
+                                );
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(&st.status)
+                            .size(11.0)
+                            .color(Color32::from_rgb(165, 175, 190)),
+                    );
+                }
+            });
+        });
+
+        if self.calibrating {
+            self.render_snip_calibrator(&ctx);
+        } else if self.show_overlay {
+            self.render_overlay(&ctx);
+        }
+    }
+}
+
+impl Drop for ChessCoachApp {
+    fn drop(&mut self) {
+        self.stop_watching();
+    }
+}
+
+pub fn run_gui() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: ViewportBuilder::default()
+            .with_title("Glockyton External Chess.com")
+            .with_inner_size([345.0, 345.0])
+            .with_resizable(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Glockyton External Chess.com",
+        options,
+        Box::new(|cc| {
+            let mut visuals = egui::Visuals::dark();
+            visuals.panel_fill = Color32::from_rgb(12, 14, 18);
+            visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(30, 36, 48, 210);
+            visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(45, 54, 72, 225);
+            visuals.widgets.active.bg_fill = Color32::from_rgb(46, 204, 113);
+            visuals.selection.bg_fill = Color32::from_rgb(39, 174, 96);
+            cc.egui_ctx.set_visuals(visuals);
+            Ok(Box::new(ChessCoachApp::default()))
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_settled_fen(
+    fen: String,
+    player_color: PlayerColor,
+    last_valid_fen: &mut Option<String>,
+    brilliant_tx: &mpsc::Sender<String>,
+    stockfish: &mut StockfishEngine,
+    applied_elo: u16,
+    movetime_shared: &Arc<AtomicU16>,
+    overlay_state: &Arc<Mutex<OverlayState>>,
+    ctx: &egui::Context,
+) {
+    let player_just_moved = last_valid_fen
+        .as_deref()
+        .is_some_and(|prev| infer_uci_move(prev, &fen, player_color).is_some());
+
+    *last_valid_fen = Some(fen.clone());
+    let _ = brilliant_tx.send(fen.clone());
+
+    if player_just_moved {
+        if let Ok(mut st) = overlay_state.lock() {
+            st.best_move = None;
+            if st.brilliant_until.is_none_or(|u| Instant::now() >= u) {
+                st.status = "Waiting for opponent's move...".to_string();
+            }
+        }
+        ctx.request_repaint();
+        ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
+        return;
+    }
+
+    let movetime_ms = movetime_shared.load(Ordering::Relaxed) as u64;
+    let mut last_streamed_move = String::new();
+    let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
+
+    let analysis_res = stockfish.analyze_fen_movetime_streaming(&fen, movetime_ms, |depth, pv_move, eval| {
+        if depth >= 8 && pv_move != last_streamed_move {
+            last_streamed_move.clear();
+            last_streamed_move.push_str(pv_move);
+            if let Ok(mut st) = overlay_state.lock() {
+                st.best_move = Some(pv_move.to_string());
+                st.evaluation = eval;
+                st.status = format!("Best: {} (d{})", pv_move, depth);
+            }
+            ctx.request_repaint();
+            ctx.request_repaint_of(overlay_id);
+        }
+    });
+
+    match analysis_res {
+        Ok(analysis) => {
+            if let Ok(mut st) = overlay_state.lock() {
+                if analysis.best_move == "(none)" {
+                    st.status = format!("No legal move for FEN: {}", fen);
+                    st.best_move = None;
+                } else {
+                    st.status = format!("Best: {} ({}ms)", analysis.best_move, movetime_ms);
+                    st.best_move = Some(analysis.best_move);
+                }
+                st.evaluation = analysis.evaluation;
+            }
+        }
+        Err(err) => {
+            if let Ok(mut st) = overlay_state.lock() {
+                st.status = format!("Stockfish restarted after error: {}", err);
+            }
+            if let Ok(mut fresh) = StockfishEngine::spawn() {
+                if fresh.init_uci().is_ok() {
+                    let _ = fresh.configure_for_bullet();
+                    let _ = fresh.set_elo(applied_elo);
+                    *stockfish = fresh;
+                }
+            }
+        }
+    }
+    ctx.request_repaint();
+    ctx.request_repaint_of(overlay_id);
+}
+
+/// Maps an algebraic square (e.g. `"e2"`) to `(row, col)` on screen (`0..8`, `0..8`).
+fn parse_square_coords(sq: &str, orientation: PlayerColor) -> Option<(usize, usize)> {
+    let bytes = sq.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let file = bytes[0].checked_sub(b'a')? as usize;
+    let rank = bytes[1].checked_sub(b'1')? as usize;
+    if file >= 8 || rank >= 8 {
+        return None;
+    }
+
+    match orientation {
+        PlayerColor::White => Some((7 - rank, file)),
+        PlayerColor::Black => Some((rank, 7 - file)),
+    }
+}
+
+fn parse_uci_move_coords(
+    uci: &str,
+    orientation: PlayerColor,
+) -> Option<((usize, usize), (usize, usize))> {
+    if !uci.is_ascii() || uci.len() < 4 {
+        return None;
+    }
+    let from = parse_square_coords(&uci[0..2], orientation)?;
+    let to = parse_square_coords(&uci[2..4], orientation)?;
+    Some((from, to))
+}
+
+fn square_rect(board_rect: Rect, row: usize, col: usize) -> Rect {
+    let sq_w = board_rect.width() / 8.0;
+    let sq_h = board_rect.height() / 8.0;
+    let min = Pos2::new(
+        board_rect.left() + col as f32 * sq_w,
+        board_rect.top() + row as f32 * sq_h,
+    );
+    Rect::from_min_size(min, Vec2::new(sq_w, sq_h))
+}
+
+fn square_center(board_rect: Rect, row: usize, col: usize) -> Pos2 {
+    square_rect(board_rect, row, col).center()
+}
+
+fn promotion_label(uci: &str) -> Option<&'static str> {
+    match uci.as_bytes().get(4).map(|b| b.to_ascii_lowercase()) {
+        Some(b'q') => Some("Promote: Queen"),
+        Some(b'r') => Some("Promote: Rook"),
+        Some(b'b') => Some("Promote: Bishop"),
+        Some(b'n') => Some("Promote: Knight"),
+        _ => None,
+    }
+}
+
+/// Draws a clean translucent arrow with a triangular head from `from` to `to`.
+fn draw_move_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32) {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let perp = Vec2::new(-dir.y, dir.x);
+
+    let head_len = 22.0_f32.min(len * 0.4);
+    let head_half_width = 13.0;
+    let shaft_end = to - dir * head_len;
+
+    painter.line_segment([from, shaft_end], Stroke::new(10.0, color));
+
+    let tip = to;
+    let left = shaft_end + perp * head_half_width;
+    let right = shaft_end - perp * head_half_width;
+    painter.add(Shape::convex_polygon(
+        vec![tip, left, right],
+        color,
+        Stroke::NONE,
+    ));
+}

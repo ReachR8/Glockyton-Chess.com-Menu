@@ -3,6 +3,7 @@
 mod analyzer;
 mod engine;
 mod gui;
+mod license;
 mod vision;
 
 use analyzer::MoveAnalyzer;
@@ -62,6 +63,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Verified FEN: {}", fen);
         }
         "watch" => {
+            let saved_key = license::load_saved_key()
+                .ok_or("No license key saved. Launch the GUI first to activate your 16-digit key.")?;
+            let session = license::verify_license_online(&saved_key)
+                .map_err(|e| format!("License check failed: {}", e.message()))?;
             let config = VisionConfig::load(resolve_writable_path(DEFAULT_CONFIG_PATH))?;
             let templates = TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR))?;
             let mut tracker = BoardTracker::new(config, templates);
@@ -69,7 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut stockfish = StockfishEngine::spawn()?;
             stockfish.init_uci()?;
-            let elo = stockfish.set_elo(TARGET_ELO)?;
+            let elo = stockfish.set_elo(TARGET_ELO.min(session.max_elo))?;
             println!("Watching board (Elo {}). Press Ctrl+C to stop.", elo);
 
             loop {

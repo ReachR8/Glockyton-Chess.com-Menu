@@ -1,5 +1,6 @@
 use crate::analyzer::{MoveAnalyzer, caro_kann_book_move, infer_uci_move, parse_board};
-use crate::engine::{EvalScore, MAX_ELO, MIN_ELO, StockfishEngine};
+use crate::engine::{EvalScore, MIN_ELO, StockfishEngine};
+use crate::license::{self, LicenseError, LicenseSession};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
@@ -22,7 +23,13 @@ use xcap::Monitor;
 const BRILLIANT_DISPLAY_DURATION: Duration = Duration::from_secs(3);
 const DEFAULT_BULLET_MOVETIME_MS: u16 = 50;
 const MIN_MOVETIME_MS: u16 = 15;
-const MAX_MOVETIME_MS: u16 = 3000;
+const LICENSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
+
+struct LicenseCheckResult {
+    raw_key: String,
+    is_heartbeat: bool,
+    result: Result<LicenseSession, LicenseError>,
+}
 
 #[derive(Default)]
 struct OverlayState {
@@ -63,6 +70,16 @@ pub struct ChessCoachApp {
     pending_calibrate_at: Option<Instant>,
     stop_flag: Option<Arc<AtomicBool>>,
     overlay_state: Arc<Mutex<OverlayState>>,
+    license_session: Option<LicenseSession>,
+    active_raw_key: Option<String>,
+    license_key_input: String,
+    license_status: String,
+    license_checking: bool,
+    license_rx: Option<mpsc::Receiver<LicenseCheckResult>>,
+    last_heartbeat_at: Option<Instant>,
+    heartbeat_failures: u8,
+    max_elo_shared: Arc<AtomicU16>,
+    max_movetime_shared: Arc<AtomicU16>,
 }
 
 impl Default for ChessCoachApp {
@@ -79,6 +96,34 @@ impl Default for ChessCoachApp {
 
         let initial_elo = 1500;
         let initial_movetime = DEFAULT_BULLET_MOVETIME_MS;
+        let saved_key = license::load_saved_key();
+        let (license_key_input, license_status, license_checking, license_rx) =
+            if let Some(ref key) = saved_key {
+                let (tx, rx) = mpsc::channel();
+                let key_clone = key.clone();
+                thread::spawn(move || {
+                    let result = license::verify_license_online(&key_clone);
+                    let _ = tx.send(LicenseCheckResult {
+                        raw_key: key_clone,
+                        is_heartbeat: false,
+                        result,
+                    });
+                });
+                (
+                    key.clone(),
+                    "Verifying saved license key...".to_string(),
+                    true,
+                    Some(rx),
+                )
+            } else {
+                (
+                    String::new(),
+                    "Enter your 16-digit key from glockyton.cc".to_string(),
+                    false,
+                    None,
+                )
+            };
+
         Self {
             elo: initial_elo,
             elo_shared: Arc::new(AtomicU16::new(initial_elo)),
@@ -103,13 +148,80 @@ impl Default for ChessCoachApp {
                 status: "Ready".to_string(),
                 ..Default::default()
             })),
+            license_session: None,
+            active_raw_key: None,
+            license_key_input,
+            license_status,
+            license_checking,
+            license_rx,
+            last_heartbeat_at: None,
+            heartbeat_failures: 0,
+            max_elo_shared: Arc::new(AtomicU16::new(1600)),
+            max_movetime_shared: Arc::new(AtomicU16::new(1000)),
         }
     }
 }
 
 impl ChessCoachApp {
+    fn begin_license_check(&mut self, ctx: &egui::Context, raw_key: String, is_heartbeat: bool) {
+        if self.license_checking {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.license_checking = true;
+        if !is_heartbeat {
+            self.license_status = "Verifying license key...".to_string();
+        }
+        self.license_rx = Some(rx);
+        thread::spawn(move || {
+            let result = license::verify_license_online(&raw_key);
+            let _ = tx.send(LicenseCheckResult {
+                raw_key,
+                is_heartbeat,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn apply_license_limits(&mut self, session: &LicenseSession) {
+        self.max_elo_shared.store(session.max_elo, Ordering::Relaxed);
+        self.max_movetime_shared
+            .store(session.max_movetime_ms, Ordering::Relaxed);
+        if self.elo > session.max_elo {
+            self.elo = session.max_elo;
+            self.elo_shared.store(self.elo, Ordering::Relaxed);
+        }
+        if self.movetime_ms > session.max_movetime_ms {
+            self.movetime_ms = session.max_movetime_ms;
+            self.movetime_shared
+                .store(self.movetime_ms, Ordering::Relaxed);
+        }
+    }
+
+    fn lock_session(&mut self, reason: String, clear_saved: bool) {
+        self.stop_watching();
+        self.calibrating = false;
+        self.license_session = None;
+        self.active_raw_key = None;
+        self.last_heartbeat_at = None;
+        self.heartbeat_failures = 0;
+        self.license_status = reason;
+        if clear_saved {
+            license::clear_saved_key();
+        }
+    }
+
     fn start_watching(&mut self, ctx: &egui::Context) {
         if self.watching {
+            return;
+        }
+        let Some(ref session) = self.license_session else {
+            return;
+        };
+        if session.is_locally_expired() {
+            self.lock_session("Your license key has expired.".to_string(), true);
             return;
         }
 
@@ -130,6 +242,8 @@ impl ChessCoachApp {
         let stop_clone = Arc::clone(&stop_flag);
         let elo_shared = Arc::clone(&self.elo_shared);
         let movetime_shared = Arc::clone(&self.movetime_shared);
+        let max_elo_shared = Arc::clone(&self.max_elo_shared);
+        let max_movetime_shared = Arc::clone(&self.max_movetime_shared);
         let brilliant_shared = Arc::clone(&self.brilliant_shared);
         let caro_kann_shared = Arc::clone(&self.caro_kann_shared);
         let overlay_state = Arc::clone(&self.overlay_state);
@@ -167,7 +281,9 @@ impl ChessCoachApp {
             }
 
             let _ = stockfish.configure_for_bullet();
-            let mut applied_elo = elo_shared.load(Ordering::Relaxed);
+            let mut applied_elo = elo_shared
+                .load(Ordering::Relaxed)
+                .min(max_elo_shared.load(Ordering::Relaxed));
             let _ = stockfish.set_elo(applied_elo);
 
             // Dedicated non-blocking worker for Brilliant Move analysis so depth-16 searches never delay bullet arrows
@@ -236,7 +352,9 @@ impl ChessCoachApp {
             let mut invalid_streak: u8 = 0;
 
             while !stop_clone.load(Ordering::Relaxed) {
-                let desired_elo = elo_shared.load(Ordering::Relaxed);
+                let desired_elo = elo_shared
+                    .load(Ordering::Relaxed)
+                    .min(max_elo_shared.load(Ordering::Relaxed));
                 if desired_elo != applied_elo {
                     if let Ok(clamped) = stockfish.set_elo(desired_elo) {
                         applied_elo = clamped;
@@ -258,6 +376,7 @@ impl ChessCoachApp {
                                     &mut stockfish,
                                     applied_elo,
                                     &movetime_shared,
+                                    &max_movetime_shared,
                                     &caro_kann_shared,
                                     &stop_clone,
                                     &overlay_state,
@@ -307,6 +426,7 @@ impl ChessCoachApp {
                             &mut stockfish,
                             applied_elo,
                             &movetime_shared,
+                            &max_movetime_shared,
                             &caro_kann_shared,
                             &stop_clone,
                             &overlay_state,
@@ -773,6 +893,68 @@ impl eframe::App for ChessCoachApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        if let Some(rx) = self.license_rx.take() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.license_checking = false;
+                    match outcome.result {
+                        Ok(session) => {
+                            let _ = license::save_key(&outcome.raw_key);
+                            self.apply_license_limits(&session);
+                            self.active_raw_key = Some(outcome.raw_key);
+                            self.license_session = Some(session);
+                            self.last_heartbeat_at = Some(Instant::now());
+                            self.heartbeat_failures = 0;
+                            self.license_status.clear();
+                        }
+                        Err(LicenseError::Rejected(msg)) => {
+                            self.lock_session(msg, true);
+                        }
+                        Err(LicenseError::Network(msg)) => {
+                            if outcome.is_heartbeat && self.license_session.is_some() {
+                                self.heartbeat_failures = self.heartbeat_failures.saturating_add(1);
+                                self.last_heartbeat_at = Some(Instant::now());
+                                if self.heartbeat_failures >= 3 {
+                                    self.lock_session(
+                                        "License heartbeat failed repeatedly. Reconnect and reactivate."
+                                            .to_string(),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                self.license_status = msg;
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.license_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.license_checking = false;
+                    if self.license_session.is_none() {
+                        self.license_status = "License verification interrupted.".to_string();
+                    }
+                }
+            }
+        }
+
+        if let Some(ref session) = self.license_session {
+            if session.is_locally_expired() {
+                self.lock_session("Your license key has expired.".to_string(), true);
+            } else if !self.license_checking
+                && self
+                    .last_heartbeat_at
+                    .is_some_and(|t| t.elapsed() >= LICENSE_HEARTBEAT_INTERVAL)
+            {
+                if let Some(ref key) = self.active_raw_key {
+                    let key_clone = key.clone();
+                    self.begin_license_check(&ctx, key_clone, true);
+                }
+            }
+        }
+
         // Execute delayed template capture after the snipping overlay has closed
         if let Some(when) = self.pending_calibrate_at {
             if Instant::now() >= when {
@@ -802,6 +984,98 @@ impl eframe::App for ChessCoachApp {
             .inner_margin(egui::Margin::same(12));
 
         egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+            let Some(session) = self.license_session.clone() else {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 165))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Glockyton External Chess.com")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(242, 245, 250)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new("LOCKED")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(248, 113, 113)),
+                                );
+                            });
+                        });
+                    });
+
+                let spacer = (ui.available_height() - 185.0).max(8.0);
+                ui.add_space(spacer);
+
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 195))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("License Activation")
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::from_rgb(242, 245, 250)),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Enter your 16-digit key from glockyton.cc")
+                                .size(11.5)
+                                .color(Color32::from_rgb(165, 175, 190)),
+                        );
+                        ui.add_space(6.0);
+                        let resp = ui.add_enabled(
+                            !self.license_checking,
+                            egui::TextEdit::singleline(&mut self.license_key_input)
+                                .hint_text("1234-5678-9012-3456")
+                                .desired_width(f32::INFINITY),
+                        );
+                        let enter_pressed =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        ui.add_space(8.0);
+                        let btn_text = if self.license_checking {
+                            "Verifying..."
+                        } else {
+                            "Activate Key"
+                        };
+                        let activate_btn = egui::Button::new(
+                            egui::RichText::new(btn_text)
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(20, 184, 166, 235))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(ui.available_width(), 30.0));
+
+                        if (ui.add_enabled(!self.license_checking, activate_btn).clicked()
+                            || enter_pressed)
+                            && !self.license_checking
+                        {
+                            let raw = self.license_key_input.trim().to_string();
+                            self.begin_license_check(&ctx, raw, false);
+                        }
+
+                        if !self.license_status.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&self.license_status)
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                        }
+                    });
+                return;
+            };
+
             // Slim top header bar
             egui::Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 165))
@@ -817,6 +1091,9 @@ impl eframe::App for ChessCoachApp {
                                 .color(Color32::from_rgb(242, 245, 250)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Key").on_hover_text("Switch license key").clicked() {
+                                self.lock_session("Enter a 16-digit key.".to_string(), true);
+                            }
                             let (status_tag, tag_color) = if self.watching {
                                 ("LIVE", Color32::from_rgb(72, 219, 132))
                             } else {
@@ -829,6 +1106,22 @@ impl eframe::App for ChessCoachApp {
                                     .color(tag_color),
                             );
                         });
+                    });
+                    ui.horizontal(|ui| {
+                        let tier_color = if session.tier == "lite_1d" {
+                            Color32::from_rgb(251, 191, 36)
+                        } else {
+                            Color32::from_rgb(45, 212, 191)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                session.tier_label,
+                                session.remaining_label()
+                            ))
+                            .size(10.5)
+                            .color(tier_color),
+                        );
                     });
                 });
 
@@ -847,7 +1140,7 @@ impl eframe::App for ChessCoachApp {
                     ui.horizontal(|ui| {
                         ui.label("Elo");
                         if ui
-                            .add(egui::Slider::new(&mut self.elo, MIN_ELO..=MAX_ELO))
+                            .add(egui::Slider::new(&mut self.elo, MIN_ELO..=session.max_elo))
                             .changed()
                         {
                             self.elo_shared.store(self.elo, Ordering::Relaxed);
@@ -859,7 +1152,7 @@ impl eframe::App for ChessCoachApp {
                         if ui
                             .add(egui::Slider::new(
                                 &mut self.movetime_ms,
-                                MIN_MOVETIME_MS..=MAX_MOVETIME_MS,
+                                MIN_MOVETIME_MS..=session.max_movetime_ms,
                             ))
                             .changed()
                         {
@@ -873,10 +1166,18 @@ impl eframe::App for ChessCoachApp {
                             ("Bullet", 35u16),
                             ("Blitz", 100u16),
                             ("Rapid", 500u16),
+                            ("1s", 1000u16),
                             ("3s", 3000u16),
                         ] {
+                            let allowed = ms <= session.max_movetime_ms;
                             let selected = self.movetime_ms == ms;
-                            if ui.selectable_label(selected, label).clicked() {
+                            let resp = ui.add_enabled(
+                                allowed,
+                                egui::Button::selectable(selected, label),
+                            );
+                            if !allowed {
+                                resp.on_disabled_hover_text("Normal tier required");
+                            } else if resp.clicked() {
                                 self.movetime_ms = ms;
                                 self.movetime_shared.store(ms, Ordering::Relaxed);
                             }
@@ -893,7 +1194,7 @@ impl eframe::App for ChessCoachApp {
                             .selectable_value(&mut self.config.player_color, PlayerColor::Black, "Black")
                             .changed();
                         if changed {
-                            let _ = self.config.save(DEFAULT_CONFIG_PATH);
+                            let _ = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
                         }
                         ui.separator();
                         ui.checkbox(&mut self.show_overlay, "Overlay");
@@ -915,7 +1216,13 @@ impl eframe::App for ChessCoachApp {
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Auto Detect").clicked() {
+                        let auto_resp = ui.add_enabled(
+                            session.allow_auto_detect,
+                            egui::Button::new("Auto Detect"),
+                        );
+                        if !session.allow_auto_detect {
+                            auto_resp.on_disabled_hover_text("Normal tier required");
+                        } else if auto_resp.clicked() {
                             self.stop_watching();
                             match auto_detect_board() {
                                 Ok(region) => {
@@ -1021,10 +1328,12 @@ impl eframe::App for ChessCoachApp {
                 });
         });
 
-        if self.calibrating {
-            self.render_snip_calibrator(&ctx);
-        } else if self.show_overlay {
-            self.render_overlay(&ctx);
+        if self.license_session.is_some() {
+            if self.calibrating {
+                self.render_snip_calibrator(&ctx);
+            } else if self.show_overlay {
+                self.render_overlay(&ctx);
+            }
         }
     }
 }
@@ -1071,6 +1380,7 @@ fn handle_settled_fen(
     stockfish: &mut StockfishEngine,
     applied_elo: u16,
     movetime_shared: &Arc<AtomicU16>,
+    max_movetime_shared: &Arc<AtomicU16>,
     caro_kann_shared: &Arc<AtomicBool>,
     stop_flag: &Arc<AtomicBool>,
     overlay_state: &Arc<Mutex<OverlayState>>,
@@ -1113,7 +1423,9 @@ fn handle_settled_fen(
         }
     }
 
-    let movetime_ms = movetime_shared.load(Ordering::Relaxed) as u64;
+    let movetime_ms = movetime_shared
+        .load(Ordering::Relaxed)
+        .min(max_movetime_shared.load(Ordering::Relaxed)) as u64;
     let mut displayed_move: Option<String> = None;
     let mut candidate_move = String::new();
     let mut candidate_streak: u8 = 0;

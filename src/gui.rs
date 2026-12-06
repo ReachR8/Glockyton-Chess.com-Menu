@@ -2,7 +2,7 @@ use crate::analyzer::{MoveAnalyzer, infer_uci_move};
 use crate::engine::{EvalScore, MAX_ELO, MIN_ELO, StockfishEngine};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, PlayerColor,
-    TemplateSet, VisionConfig, calibrate_starting_position, is_valid_fen,
+    TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, TextureHandle,
@@ -847,6 +847,26 @@ impl eframe::App for ChessCoachApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    if ui.button("Auto Detect").clicked() {
+                        self.stop_watching();
+                        match auto_detect_board() {
+                            Ok(region) => {
+                                self.config.board_region = region;
+                                let _ = self.config.save(DEFAULT_CONFIG_PATH);
+                                if let Ok(mut st) = self.overlay_state.lock() {
+                                    st.status = format!(
+                                        "Detected board: {}x{} at {},{}",
+                                        region.width, region.height, region.x, region.y
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut st) = self.overlay_state.lock() {
+                                    st.status = format!("Auto detect failed: {}", err);
+                                }
+                            }
+                        }
+                    }
                     if ui.button("Snip Board").clicked() {
                         self.begin_snip_calibration(&ctx);
                     }
@@ -854,6 +874,10 @@ impl eframe::App for ChessCoachApp {
                         self.stop_watching();
                         self.pending_calibrate_at = Some(Instant::now() + Duration::from_millis(100));
                     }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_overlay, "Overlay");
                     if ui
                         .checkbox(&mut self.brilliant_enabled, "Brilliant")
@@ -941,7 +965,7 @@ pub fn run_gui() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: ViewportBuilder::default()
             .with_title("Glockyton External Chess.com")
-            .with_inner_size([345.0, 345.0])
+            .with_inner_size([345.0, 365.0])
             .with_resizable(true),
         ..Default::default()
     };

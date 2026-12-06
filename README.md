@@ -13,6 +13,7 @@ External Rust chess overlay using Stockfish UCI and screen capture (`eframe`/`eg
 
 ## Controls
 
-- **Snip Board**: Drag a box around the 8x8 board on screen.
+- **Auto Detect**: Automatically find the 8x8 chessboard on screen.
+- **Snip Board**: Manually drag a box around the 8x8 board on screen.
 - **Capture Templates**: Capture piece templates from the starting position if using a custom theme.
 - **Start / Stop**: Toggle live board tracking and the move arrow overlay.

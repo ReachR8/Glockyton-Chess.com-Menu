@@ -205,6 +205,315 @@ pub fn capture_board_region(region: &BoardRegion) -> Result<RgbaImage, Box<dyn E
     Ok(captured)
 }
 
+/// Scans all connected monitors for an 8x8 chessboard and returns its screen bounding box.
+pub fn auto_detect_board() -> Result<BoardRegion, Box<dyn Error>> {
+    let monitors = Monitor::all()?;
+    let mut best: Option<(BoardRegion, u32)> = None;
+
+    for monitor in monitors {
+        let mon_x = monitor.x()?;
+        let mon_y = monitor.y()?;
+        let img = monitor.capture_image()?;
+        if let Some((local_region, score)) = auto_detect_board_in_image_scored(&img) {
+            let global_region = BoardRegion {
+                x: mon_x + local_region.x,
+                y: mon_y + local_region.y,
+                width: local_region.width,
+                height: local_region.height,
+            };
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((global_region, score));
+            }
+        }
+    }
+
+    best.map(|(r, _)| r)
+        .ok_or_else(|| "no chessboard detected on screen".into())
+}
+
+/// Detects an 8x8 chessboard bounding box inside an arbitrary screen image.
+#[allow(dead_code)]
+pub fn auto_detect_board_in_image(img: &RgbaImage) -> Option<BoardRegion> {
+    auto_detect_board_in_image_scored(img).map(|(r, _)| r)
+}
+
+fn color_dist(a: [u8; 4], b: [u8; 4]) -> u16 {
+    a[0].abs_diff(b[0]) as u16 + a[1].abs_diff(b[1]) as u16 + a[2].abs_diff(b[2]) as u16
+}
+
+fn auto_detect_board_in_image_scored(img: &RgbaImage) -> Option<(BoardRegion, u32)> {
+    let full_w = img.width();
+    let full_h = img.height();
+    let hw = full_w / 2;
+    let hh = full_h / 2;
+    if hw < 120 || hh < 120 {
+        return None;
+    }
+
+    let get_half = |x: u32, y: u32| -> [u8; 4] { img.get_pixel(x * 2, y * 2).0 };
+
+    // 1. Scan horizontal lines for 7 evenly-spaced alternating square transitions
+    let mut x_votes: HashMap<(i32, i32), (i64, i64, u32)> = HashMap::new();
+    let mut y = 4u32;
+    while y + 4 < hh {
+        let mut edges: Vec<i32> = Vec::new();
+        let mut x = 3u32;
+        while x + 3 < hw {
+            let p_l = get_half(x - 2, y);
+            let p_r = get_half(x + 2, y);
+            if color_dist(p_l, p_r) >= 25
+                && color_dist(get_half(x - 3, y), get_half(x - 1, y)) <= 16
+                && color_dist(get_half(x + 1, y), get_half(x + 3, y)) <= 16
+            {
+                if edges.last().is_none_or(|&prev| (x as i32) - prev >= 8) {
+                    edges.push(x as i32);
+                }
+            }
+            x += 1;
+        }
+
+        if edges.len() >= 7 {
+            for w_idx in 0..=(edges.len() - 7) {
+                let mut diffs = [0i32; 6];
+                for k in 0..6 {
+                    diffs[k] = edges[w_idx + k + 1] - edges[w_idx + k];
+                }
+                let mut sorted = diffs;
+                sorted.sort_unstable();
+                let s = sorted[3];
+                if !(14..=95).contains(&s) {
+                    continue;
+                }
+                if diffs.iter().any(|&d| (d - s).abs() > 3) {
+                    continue;
+                }
+
+                // Check alternating parity colors across the 8 squares
+                let x0 = edges[w_idx] - s;
+                if x0 < 0 || x0 + s * 8 >= hw as i32 {
+                    continue;
+                }
+                let mut even_ref = None;
+                let mut odd_ref = None;
+                let mut parity_ok = true;
+                for sq in 0..8 {
+                    let sx = (x0 + sq * s + s / 2) as u32;
+                    let c = get_half(sx, y);
+                    if sq % 2 == 0 {
+                        match even_ref {
+                            None => even_ref = Some(c),
+                            Some(r) if color_dist(c, r) > 40 => parity_ok = false,
+                            _ => {}
+                        }
+                    } else {
+                        match odd_ref {
+                            None => odd_ref = Some(c),
+                            Some(r) if color_dist(c, r) > 40 => parity_ok = false,
+                            _ => {}
+                        }
+                    }
+                }
+                if !parity_ok {
+                    continue;
+                }
+                if let (Some(ec), Some(oc)) = (even_ref, odd_ref) {
+                    if color_dist(ec, oc) < 25 {
+                        continue;
+                    }
+                }
+
+                let key = (x0 / 3, s / 2);
+                let entry = x_votes.entry(key).or_insert((0, 0, 0));
+                entry.0 += x0 as i64;
+                entry.1 += s as i64;
+                entry.2 += 1;
+            }
+        }
+        y += 4;
+    }
+
+    let mut top_x: Vec<(i32, i32, u32)> = x_votes
+        .into_values()
+        .map(|(sx0, ss, cnt)| ((sx0 / cnt as i64) as i32, (ss / cnt as i64) as i32, cnt))
+        .collect();
+    top_x.sort_by(|a, b| b.2.cmp(&a.2));
+    top_x.truncate(5);
+
+    let mut best: Option<(BoardRegion, u32)> = None;
+
+    // 2. For top horizontal candidates, find matching vertical grid lines along square margins
+    for (x0_h, sw_h, _) in top_x {
+        let mut y_votes: HashMap<(i32, i32), (i64, i64, u32)> = HashMap::new();
+        for sq_col in 0..8 {
+            for offset in [3, sw_h - 3] {
+                let vx = (x0_h + sq_col * sw_h + offset).clamp(0, hw as i32 - 1) as u32;
+                let mut edges: Vec<i32> = Vec::new();
+                let mut vy = 3u32;
+                while vy + 3 < hh {
+                    let p_t = get_half(vx, vy - 2);
+                    let p_b = get_half(vx, vy + 2);
+                    if color_dist(p_t, p_b) >= 25
+                        && color_dist(get_half(vx, vy - 3), get_half(vx, vy - 1)) <= 16
+                        && color_dist(get_half(vx, vy + 1), get_half(vx, vy + 3)) <= 16
+                    {
+                        if edges.last().is_none_or(|&prev| (vy as i32) - prev >= 8) {
+                            edges.push(vy as i32);
+                        }
+                    }
+                    vy += 1;
+                }
+
+                if edges.len() >= 7 {
+                    for w_idx in 0..=(edges.len() - 7) {
+                        let mut diffs = [0i32; 6];
+                        for k in 0..6 {
+                            diffs[k] = edges[w_idx + k + 1] - edges[w_idx + k];
+                        }
+                        let mut sorted = diffs;
+                        sorted.sort_unstable();
+                        let sh = sorted[3];
+                        if (sh - sw_h).abs() > 4 {
+                            continue;
+                        }
+                        if diffs.iter().any(|&d| (d - sh).abs() > 3) {
+                            continue;
+                        }
+                        let y0 = edges[w_idx] - sh;
+                        if y0 < 0 || y0 + sh * 8 >= hh as i32 {
+                            continue;
+                        }
+                        let key = (y0 / 3, sh / 2);
+                        let entry = y_votes.entry(key).or_insert((0, 0, 0));
+                        entry.0 += y0 as i64;
+                        entry.1 += sh as i64;
+                        entry.2 += 1;
+                    }
+                }
+            }
+        }
+
+        let mut top_y: Vec<(i32, i32, u32)> = y_votes
+            .into_values()
+            .map(|(sy0, ss, cnt)| ((sy0 / cnt as i64) as i32, (ss / cnt as i64) as i32, cnt))
+            .collect();
+        top_y.sort_by(|a, b| b.2.cmp(&a.2));
+        top_y.truncate(4);
+
+        for (y0_h, sh_h, _) in top_y {
+            let rx = (x0_h * 2).max(0);
+            let ry = (y0_h * 2).max(0);
+            let rw = (sw_h * 16).max(64) as u32;
+            let rh = (sh_h * 16).max(64) as u32;
+            if rx as u32 + rw > full_w || ry as u32 + rh > full_h {
+                continue;
+            }
+            let refined = refine_board_edges(img, BoardRegion { x: rx, y: ry, width: rw, height: rh });
+            let score = checkerboard_corner_score(img, &refined);
+            if score >= 28 && best.is_none_or(|(_, bs)| score > bs) {
+                best = Some((refined, score));
+            }
+        }
+    }
+
+    best
+}
+
+fn refine_board_edges(img: &RgbaImage, r: BoardRegion) -> BoardRegion {
+    let full_w = img.width() as i32;
+    let full_h = img.height() as i32;
+    let sq_w = r.width as i32 / 8;
+    let sq_h = r.height as i32 / 8;
+
+    let snap_x = |approx_x: i32| -> i32 {
+        let mut best_x = approx_x;
+        let mut best_grad = 0u32;
+        for dx in -4..=4 {
+            let x = approx_x + dx;
+            if x < 2 || x + 2 >= full_w {
+                continue;
+            }
+            let mut grad = 0u32;
+            for row in 0..8 {
+                let y = (r.y + row * sq_h + sq_h / 2).clamp(0, full_h - 1) as u32;
+                grad += color_dist(img.get_pixel((x - 2) as u32, y).0, img.get_pixel((x + 2) as u32, y).0) as u32;
+            }
+            if grad > best_grad {
+                best_grad = grad;
+                best_x = x;
+            }
+        }
+        best_x
+    };
+
+    let snap_y = |approx_y: i32| -> i32 {
+        let mut best_y = approx_y;
+        let mut best_grad = 0u32;
+        for dy in -4..=4 {
+            let y = approx_y + dy;
+            if y < 2 || y + 2 >= full_h {
+                continue;
+            }
+            let mut grad = 0u32;
+            for col in 0..8 {
+                let x = (r.x + col * sq_w + sq_w / 2).clamp(0, full_w - 1) as u32;
+                grad += color_dist(img.get_pixel(x, (y - 2) as u32).0, img.get_pixel(x, (y + 2) as u32).0) as u32;
+            }
+            if grad > best_grad {
+                best_grad = grad;
+                best_y = y;
+            }
+        }
+        best_y
+    };
+
+    // Snap using the first internal grid lines (x0 + sq_w, x0 + 7*sq_w) which always have clean contrast
+    let left_inner = snap_x(r.x + sq_w);
+    let right_inner = snap_x(r.x + 7 * sq_w);
+    let new_sq_w = ((right_inner - left_inner) as f32 / 6.0).round() as i32;
+    let new_x = (left_inner - new_sq_w).max(0);
+    let new_w = (new_sq_w * 8).clamp(64, full_w - new_x) as u32;
+
+    let top_inner = snap_y(r.y + sq_h);
+    let bot_inner = snap_y(r.y + 7 * sq_h);
+    let new_sq_h = ((bot_inner - top_inner) as f32 / 6.0).round() as i32;
+    let new_y = (top_inner - new_sq_h).max(0);
+    let new_h = (new_sq_h * 8).clamp(64, full_h - new_y) as u32;
+
+    BoardRegion {
+        x: new_x,
+        y: new_y,
+        width: new_w,
+        height: new_h,
+    }
+}
+
+fn checkerboard_corner_score(img: &RgbaImage, r: &BoardRegion) -> u32 {
+    let full_w = img.width() as i32;
+    let full_h = img.height() as i32;
+    let d = ((r.width.min(r.height) / 8) / 10).clamp(3, 8) as i32;
+    let mut score = 0u32;
+
+    for row in 1..8 {
+        let gy = r.y + (row * r.height as i32) / 8;
+        for col in 1..8 {
+            let gx = r.x + (col * r.width as i32) / 8;
+            if gx - d < 0 || gx + d >= full_w || gy - d < 0 || gy + d >= full_h {
+                continue;
+            }
+            let tl = img.get_pixel((gx - d) as u32, (gy - d) as u32).0;
+            let tr = img.get_pixel((gx + d) as u32, (gy - d) as u32).0;
+            let bl = img.get_pixel((gx - d) as u32, (gy + d) as u32).0;
+            let br = img.get_pixel((gx + d) as u32, (gy + d) as u32).0;
+
+            if color_dist(tl, br) <= 35 && color_dist(tr, bl) <= 35 && color_dist(tl, tr) >= 25 {
+                score += 1;
+            }
+        }
+    }
+
+    score
+}
+
 /// Divides a captured chessboard image into an 8x8 grid of square images (`[row][col]`).
 pub fn slice_into_squares(board_img: &RgbaImage) -> [[RgbaImage; 8]; 8] {
     let total_w = board_img.width();
@@ -1010,5 +1319,43 @@ mod tests {
             fen,
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
         );
+    }
+
+    #[test]
+    fn test_auto_detect_board_in_image() {
+        // Place an 800x800 chessboard at (389, 148) on a 1920x1080 dark desktop
+        let mut desktop = RgbaImage::from_pixel(1920, 1080, Rgba([32, 34, 38, 255]));
+        // Add simulated sidebar panels on the desktop
+        for y in 100..980 {
+            for x in 40..320 {
+                desktop.put_pixel(x, y, Rgba([44, 46, 52, 255]));
+            }
+            for x in 1260..1760 {
+                desktop.put_pixel(x, y, Rgba([44, 46, 52, 255]));
+            }
+        }
+
+        let bx = 389u32;
+        let by = 148u32;
+        for row in 0..8u32 {
+            for col in 0..8u32 {
+                let color = if (row + col) % 2 == 0 {
+                    Rgba([238, 238, 210, 255])
+                } else {
+                    Rgba([118, 150, 86, 255])
+                };
+                for y in (by + row * 100)..(by + (row + 1) * 100) {
+                    for x in (bx + col * 100)..(bx + (col + 1) * 100) {
+                        desktop.put_pixel(x, y, color);
+                    }
+                }
+            }
+        }
+
+        let detected = auto_detect_board_in_image(&desktop).expect("should detect chessboard");
+        assert!((detected.x - bx as i32).abs() <= 3, "x: {}", detected.x);
+        assert!((detected.y - by as i32).abs() <= 3, "y: {}", detected.y);
+        assert!((detected.width as i32 - 800).abs() <= 6, "w: {}", detected.width);
+        assert!((detected.height as i32 - 800).abs() <= 6, "h: {}", detected.height);
     }
 }

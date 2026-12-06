@@ -944,6 +944,120 @@ pub fn is_valid_fen(fen: &str) -> bool {
     white_kings == 1 && black_kings == 1
 }
 
+/// Tracks castling rights and en-passant target squares across consecutive board states.
+pub struct GameState {
+    white_king_side: bool,
+    white_queen_side: bool,
+    black_king_side: bool,
+    black_queen_side: bool,
+    en_passant: Option<String>,
+    prev_board: Option<[[Option<char>; 8]; 8]>,
+}
+
+impl GameState {
+    pub fn new() -> Self {
+        Self {
+            white_king_side: true,
+            white_queen_side: true,
+            black_king_side: true,
+            black_queen_side: true,
+            en_passant: None,
+            prev_board: None,
+        }
+    }
+
+    pub fn update_and_format_fen(&mut self, raw_fen: &str, active_color: PlayerColor) -> String {
+        let placement = raw_fen.split_whitespace().next().unwrap_or(raw_fen);
+        let Some(board) = crate::analyzer::parse_board(raw_fen) else {
+            return raw_fen.to_string();
+        };
+
+        if placement == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR" {
+            self.white_king_side = true;
+            self.white_queen_side = true;
+            self.black_king_side = true;
+            self.black_queen_side = true;
+            self.en_passant = None;
+        }
+
+        if board[7][4] != Some('K') {
+            self.white_king_side = false;
+            self.white_queen_side = false;
+        }
+        if board[7][7] != Some('R') {
+            self.white_king_side = false;
+        }
+        if board[7][0] != Some('R') {
+            self.white_queen_side = false;
+        }
+        if board[0][4] != Some('k') {
+            self.black_king_side = false;
+            self.black_queen_side = false;
+        }
+        if board[0][7] != Some('r') {
+            self.black_king_side = false;
+        }
+        if board[0][0] != Some('r') {
+            self.black_queen_side = false;
+        }
+
+        if let Some(prev) = self.prev_board {
+            if prev != board {
+                let mut found_ep = None;
+                for c in 0..8 {
+                    if prev[6][c] == Some('P')
+                        && prev[4][c].is_none()
+                        && board[6][c].is_none()
+                        && board[5][c].is_none()
+                        && board[4][c] == Some('P')
+                    {
+                        found_ep = Some(format!("{}3", (b'a' + c as u8) as char));
+                        break;
+                    }
+                    if prev[1][c] == Some('p')
+                        && prev[3][c].is_none()
+                        && board[1][c].is_none()
+                        && board[2][c].is_none()
+                        && board[3][c] == Some('p')
+                    {
+                        found_ep = Some(format!("{}6", (b'a' + c as u8) as char));
+                        break;
+                    }
+                }
+                self.en_passant = found_ep;
+            }
+        }
+
+        self.prev_board = Some(board);
+
+        let mut castling = String::new();
+        if self.white_king_side {
+            castling.push('K');
+        }
+        if self.white_queen_side {
+            castling.push('Q');
+        }
+        if self.black_king_side {
+            castling.push('k');
+        }
+        if self.black_queen_side {
+            castling.push('q');
+        }
+        if castling.is_empty() {
+            castling.push('-');
+        }
+
+        let ep = self.en_passant.as_deref().unwrap_or("-");
+        format!(
+            "{} {} {} {} 0 1",
+            placement,
+            active_color.fen_char(),
+            castling,
+            ep
+        )
+    }
+}
+
 /// Reconstructs a valid FEN string from an 8x8 grid of classified screen squares.
 /// Automatically flips the board when `player_color == PlayerColor::Black`.
 pub fn board_to_fen(
@@ -1011,6 +1125,12 @@ impl BoardTracker {
             last_grid: None,
             cached_monitor: None,
         }
+    }
+
+    /// Clears cached frame/grid state so the next capture performs a full 64-square scan.
+    pub fn reset_cache(&mut self) {
+        self.last_board_img = None;
+        self.last_grid = None;
     }
 
     fn capture_board_fast(&mut self) -> Result<RgbaImage, Box<dyn Error>> {
@@ -1357,5 +1477,41 @@ mod tests {
         assert!((detected.y - by as i32).abs() <= 3, "y: {}", detected.y);
         assert!((detected.width as i32 - 800).abs() <= 6, "w: {}", detected.width);
         assert!((detected.height as i32 - 800).abs() <= 6, "h: {}", detected.height);
+    }
+
+    #[test]
+    fn test_game_state_castling_and_en_passant() {
+        let mut gs = GameState::new();
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(start, PlayerColor::White),
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        );
+
+        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(after_e4, PlayerColor::Black),
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+        );
+
+        let after_c5 = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(after_c5, PlayerColor::White),
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 1"
+        );
+
+        // White moves king to e2 -> White castling permanently revoked
+        let after_ke2 = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPPKPPP/RNBQ1BNR b - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(after_ke2, PlayerColor::Black),
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPPKPPP/RNBQ1BNR b kq - 0 1"
+        );
+
+        // Even if White king moves back to e1, White castling remains revoked
+        let after_ke1 = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(after_ke1, PlayerColor::White),
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w kq - 0 1"
+        );
     }
 }

@@ -2,6 +2,9 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 pub const DEFAULT_STOCKFISH_PATH: &str = "./assets/stockfish/stockfish.exe";
 pub const MIN_ELO: u16 = 1320;
@@ -141,34 +144,46 @@ impl StockfishEngine {
     }
 
     pub fn analyze_fen(&mut self, fen: &str) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, "go movetime 500", |_, _, _| {})
+        self.analyze_with_go(fen, "go movetime 500", None, |_, _, _| {})
     }
 
     #[allow(dead_code)]
     pub fn analyze_fen_movetime(&mut self, fen: &str, movetime_ms: u64) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, &format!("go movetime {}", movetime_ms.max(10)), |_, _, _| {})
+        self.analyze_with_go(
+            fen,
+            &format!("go movetime {}", movetime_ms.max(10)),
+            None,
+            |_, _, _| {},
+        )
     }
 
     pub fn analyze_fen_movetime_streaming<F>(
         &mut self,
         fen: &str,
         movetime_ms: u64,
+        stop_flag: Option<&AtomicBool>,
         on_pv: F,
     ) -> io::Result<AnalysisResult>
     where
         F: FnMut(u8, &str, Option<EvalScore>),
     {
-        self.analyze_with_go(fen, &format!("go movetime {}", movetime_ms.max(10)), on_pv)
+        self.analyze_with_go(
+            fen,
+            &format!("go movetime {}", movetime_ms.max(10)),
+            stop_flag,
+            on_pv,
+        )
     }
 
     pub fn analyze_fen_depth(&mut self, fen: &str, depth: u8) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, &format!("go depth {}", depth), |_, _, _| {})
+        self.analyze_with_go(fen, &format!("go depth {}", depth), None, |_, _, _| {})
     }
 
     fn analyze_with_go<F>(
         &mut self,
         fen: &str,
         go_cmd: &str,
+        stop_flag: Option<&AtomicBool>,
         mut on_pv: F,
     ) -> io::Result<AnalysisResult>
     where
@@ -180,8 +195,14 @@ impl StockfishEngine {
         let mut evaluation: Option<EvalScore> = None;
         let mut top_candidate_move: Option<String> = None;
         let mut line = String::new();
+        let mut sent_stop = false;
 
         loop {
+            if !sent_stop && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                let _ = self.send_command("stop");
+                sent_stop = true;
+            }
+
             line.clear();
             let bytes = self.stdout.read_line(&mut line)?;
             if bytes == 0 {
@@ -223,6 +244,14 @@ impl StockfishEngine {
 impl Drop for StockfishEngine {
     fn drop(&mut self) {
         let _ = self.send_command("quit");
+        for _ in 0..10 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(15)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -233,9 +262,11 @@ pub fn clamp_elo(rating: u16) -> u16 {
 }
 
 /// Parses a UCI `info` line for `depth <d>`, `score cp/mate <n>`, and the first move after `pv`.
+/// Ignores bound-only lines (`upperbound`/`lowerbound`) and secondary MultiPV lines (`multipv != 1`).
 fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<String>) {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let mut depth = None;
+    let mut multipv: u8 = 1;
     let mut score = None;
     let mut pv_move = None;
 
@@ -247,6 +278,15 @@ fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<St
                     depth = Some(d);
                 }
                 i += 2;
+            }
+            "multipv" if i + 1 < tokens.len() => {
+                if let Ok(m) = tokens[i + 1].parse::<u8>() {
+                    multipv = m;
+                }
+                i += 2;
+            }
+            "upperbound" | "lowerbound" => {
+                return (None, None, None);
             }
             "score" if i + 2 < tokens.len() => {
                 match tokens[i + 1] {
@@ -272,6 +312,10 @@ fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<St
                 i += 1;
             }
         }
+    }
+
+    if multipv != 1 {
+        return (None, None, None);
     }
 
     (depth, score, pv_move)
@@ -309,5 +353,20 @@ mod tests {
         let (score, pv) = parse_info_line(line);
         assert_eq!(score, Some(EvalScore::Mate(3)));
         assert_eq!(pv.as_deref(), Some("d1h5"));
+    }
+
+    #[test]
+    fn test_parse_info_line_ignores_multipv_2_and_bounds() {
+        let mpv2 = "info depth 12 multipv 2 score cp -15 pv d2d4 d7d5";
+        assert_eq!(parse_info_line_full(mpv2), (None, None, None));
+
+        let bound = "info depth 12 multipv 1 score cp 40 lowerbound nodes 1234 pv e2e4";
+        assert_eq!(parse_info_line_full(bound), (None, None, None));
+
+        let mpv1 = "info depth 12 multipv 1 score cp 30 pv e2e4 e7e5";
+        assert_eq!(
+            parse_info_line_full(mpv1),
+            (Some(12), Some(EvalScore::Centipawns(30)), Some("e2e4".to_string()))
+        );
     }
 }

@@ -1,7 +1,7 @@
-use crate::analyzer::{MoveAnalyzer, infer_uci_move};
+use crate::analyzer::{MoveAnalyzer, caro_kann_book_move, infer_uci_move, parse_board};
 use crate::engine::{EvalScore, MAX_ELO, MIN_ELO, StockfishEngine};
 use crate::vision::{
-    BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, PlayerColor,
+    BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
 };
 use eframe::egui::{
@@ -21,11 +21,12 @@ use xcap::Monitor;
 const BRILLIANT_DISPLAY_DURATION: Duration = Duration::from_secs(3);
 const DEFAULT_BULLET_MOVETIME_MS: u16 = 50;
 const MIN_MOVETIME_MS: u16 = 15;
-const MAX_MOVETIME_MS: u16 = 500;
+const MAX_MOVETIME_MS: u16 = 3000;
 
 #[derive(Default)]
 struct OverlayState {
     best_move: Option<String>,
+    current_fen: Option<String>,
     evaluation: Option<EvalScore>,
     brilliant_dest_square: Option<String>,
     brilliant_until: Option<Instant>,
@@ -47,6 +48,8 @@ pub struct ChessCoachApp {
     movetime_shared: Arc<AtomicU16>,
     brilliant_enabled: bool,
     brilliant_shared: Arc<AtomicBool>,
+    caro_kann_enabled: bool,
+    caro_kann_shared: Arc<AtomicBool>,
     config: VisionConfig,
     watching: bool,
     show_overlay: bool,
@@ -81,6 +84,8 @@ impl Default for ChessCoachApp {
             movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
             brilliant_enabled: false,
             brilliant_shared: Arc::new(AtomicBool::new(false)),
+            caro_kann_enabled: true,
+            caro_kann_shared: Arc::new(AtomicBool::new(true)),
             config,
             watching: false,
             show_overlay: false,
@@ -123,6 +128,7 @@ impl ChessCoachApp {
         let elo_shared = Arc::clone(&self.elo_shared);
         let movetime_shared = Arc::clone(&self.movetime_shared);
         let brilliant_shared = Arc::clone(&self.brilliant_shared);
+        let caro_kann_shared = Arc::clone(&self.caro_kann_shared);
         let overlay_state = Arc::clone(&self.overlay_state);
         let ctx_clone = ctx.clone();
 
@@ -218,8 +224,10 @@ impl ChessCoachApp {
             });
 
             let mut tracker = BoardTracker::new(config, templates);
+            let mut game_state = GameState::new();
             let mut last_valid_fen: Option<String> = None;
             let mut pending_fen: Option<String> = None;
+            let mut invalid_streak: u8 = 0;
 
             while !stop_clone.load(Ordering::Relaxed) {
                 let desired_elo = elo_shared.load(Ordering::Relaxed);
@@ -238,11 +246,14 @@ impl ChessCoachApp {
                                 handle_settled_fen(
                                     pending,
                                     config.player_color,
+                                    &mut game_state,
                                     &mut last_valid_fen,
                                     &brilliant_tx,
                                     &mut stockfish,
                                     applied_elo,
                                     &movetime_shared,
+                                    &caro_kann_shared,
+                                    &stop_clone,
                                     &overlay_state,
                                     &ctx_clone,
                                 );
@@ -254,13 +265,18 @@ impl ChessCoachApp {
                     Ok(Some(fen)) => {
                         if !is_valid_fen(&fen) {
                             pending_fen = None;
-                            if let Ok(mut st) = overlay_state.lock() {
-                                st.status = format!("Invalid FEN: {}", fen);
+                            tracker.reset_cache();
+                            invalid_streak = invalid_streak.saturating_add(1);
+                            if invalid_streak >= 3 {
+                                if let Ok(mut st) = overlay_state.lock() {
+                                    st.status = format!("Invalid FEN: {}", fen);
+                                }
+                                ctx_clone.request_repaint();
                             }
-                            ctx_clone.request_repaint();
                             thread::sleep(Duration::from_millis(20));
                             continue;
                         }
+                        invalid_streak = 0;
 
                         if last_valid_fen.as_deref() == Some(fen.as_str()) {
                             pending_fen = None;
@@ -279,11 +295,14 @@ impl ChessCoachApp {
                         handle_settled_fen(
                             fen,
                             config.player_color,
+                            &mut game_state,
                             &mut last_valid_fen,
                             &brilliant_tx,
                             &mut stockfish,
                             applied_elo,
                             &movetime_shared,
+                            &caro_kann_shared,
+                            &stop_clone,
                             &overlay_state,
                             &ctx_clone,
                         );
@@ -308,6 +327,9 @@ impl ChessCoachApp {
         self.show_overlay = false;
         self.overlay_excluded_from_capture = false;
         if let Ok(mut st) = self.overlay_state.lock() {
+            st.best_move = None;
+            st.evaluation = None;
+            st.current_fen = None;
             st.status = "Stopped watching.".to_string();
         }
     }
@@ -593,7 +615,7 @@ impl ChessCoachApp {
                     let rect = ui.max_rect();
                     let painter = ui.painter();
 
-                    let (best_move, brilliant_dest, brilliant_active) = {
+                    let (best_move, current_fen, brilliant_dest, brilliant_active) = {
                         let Ok(st) = self.overlay_state.lock() else {
                             return;
                         };
@@ -602,6 +624,7 @@ impl ChessCoachApp {
                             .is_some_and(|until| Instant::now() < until);
                         (
                             st.best_move.clone(),
+                            st.current_fen.clone(),
                             st.brilliant_dest_square.clone(),
                             active,
                         )
@@ -620,8 +643,12 @@ impl ChessCoachApp {
                                 Color32::from_rgba_unmultiplied(46, 204, 113, 210),
                             );
 
-                            // If this is a pawn promotion (e.g. e7e8q), draw a label above the arrow
-                            if let Some(promo_label) = promotion_label(uci) {
+                            // Only show promotion popup when the moving piece is actually a pawn
+                            if current_fen
+                                .as_deref()
+                                .is_some_and(|f| is_pawn_promotion(f, uci))
+                            {
+                                if let Some(promo_label) = promotion_label(uci) {
                                 let mid = Pos2::new((from.x + to.x) * 0.5, from.y.min(to.y) - 24.0);
                                 let badge_size = Vec2::new(146.0, 26.0);
                                 let clamped_x = mid
@@ -652,6 +679,7 @@ impl ChessCoachApp {
                                     FontId::proportional(14.0),
                                     Color32::WHITE,
                                 );
+                                }
                             }
                         }
                     }
@@ -799,7 +827,12 @@ impl eframe::App for ChessCoachApp {
                 });
 
                 ui.horizontal(|ui| {
-                    for (label, ms) in [("Bullet", 35u16), ("Blitz", 100u16), ("Rapid", 300u16)] {
+                    for (label, ms) in [
+                        ("Bullet", 35u16),
+                        ("Blitz", 100u16),
+                        ("Rapid", 500u16),
+                        ("3s", 3000u16),
+                    ] {
                         let selected = self.movetime_ms == ms;
                         if ui.selectable_label(selected, label).clicked() {
                             self.movetime_ms = ms;
@@ -885,6 +918,13 @@ impl eframe::App for ChessCoachApp {
                     {
                         self.brilliant_shared
                             .store(self.brilliant_enabled, Ordering::Relaxed);
+                    }
+                    if ui
+                        .checkbox(&mut self.caro_kann_enabled, "Caro-Kann")
+                        .changed()
+                    {
+                        self.caro_kann_shared
+                            .store(self.caro_kann_enabled, Ordering::Relaxed);
                     }
                 });
             });
@@ -990,11 +1030,14 @@ pub fn run_gui() -> eframe::Result<()> {
 fn handle_settled_fen(
     fen: String,
     player_color: PlayerColor,
+    game_state: &mut GameState,
     last_valid_fen: &mut Option<String>,
     brilliant_tx: &mpsc::Sender<String>,
     stockfish: &mut StockfishEngine,
     applied_elo: u16,
     movetime_shared: &Arc<AtomicU16>,
+    caro_kann_shared: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
     overlay_state: &Arc<Mutex<OverlayState>>,
     ctx: &egui::Context,
 ) {
@@ -1003,7 +1046,12 @@ fn handle_settled_fen(
         .is_some_and(|prev| infer_uci_move(prev, &fen, player_color).is_some());
 
     *last_valid_fen = Some(fen.clone());
+    let fen = game_state.update_and_format_fen(&fen, player_color);
     let _ = brilliant_tx.send(fen.clone());
+
+    if let Ok(mut st) = overlay_state.lock() {
+        st.current_fen = Some(fen.clone());
+    }
 
     if player_just_moved {
         if let Ok(mut st) = overlay_state.lock() {
@@ -1017,23 +1065,73 @@ fn handle_settled_fen(
         return;
     }
 
-    let movetime_ms = movetime_shared.load(Ordering::Relaxed) as u64;
-    let mut last_streamed_move = String::new();
-    let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
-
-    let analysis_res = stockfish.analyze_fen_movetime_streaming(&fen, movetime_ms, |depth, pv_move, eval| {
-        if depth >= 8 && pv_move != last_streamed_move {
-            last_streamed_move.clear();
-            last_streamed_move.push_str(pv_move);
+    if caro_kann_shared.load(Ordering::Relaxed) {
+        if let Some(book_mv) = caro_kann_book_move(&fen, player_color) {
             if let Ok(mut st) = overlay_state.lock() {
-                st.best_move = Some(pv_move.to_string());
-                st.evaluation = eval;
-                st.status = format!("Best: {} (d{})", pv_move, depth);
+                st.best_move = Some(book_mv.to_string());
+                st.evaluation = None;
+                st.status = format!("Caro-Kann: {}", book_mv);
             }
             ctx.request_repaint();
-            ctx.request_repaint_of(overlay_id);
+            ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
+            return;
         }
-    });
+    }
+
+    let movetime_ms = movetime_shared.load(Ordering::Relaxed) as u64;
+    let mut displayed_move: Option<String> = None;
+    let mut candidate_move = String::new();
+    let mut candidate_streak: u8 = 0;
+    let mut last_update_at: Option<Instant> = None;
+    let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
+
+    let analysis_res = stockfish.analyze_fen_movetime_streaming(
+        &fen,
+        movetime_ms,
+        Some(stop_flag.as_ref()),
+        |depth, pv_move, eval| {
+            if depth < 10 || stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let should_update = match displayed_move.as_deref() {
+                None => true,
+                Some(curr) if curr == pv_move => {
+                    candidate_streak = 0;
+                    false
+                }
+                Some(_) => {
+                    if candidate_move == pv_move {
+                        candidate_streak = candidate_streak.saturating_add(1);
+                    } else {
+                        candidate_move.clear();
+                        candidate_move.push_str(pv_move);
+                        candidate_streak = 1;
+                    }
+                    let elapsed_ok = last_update_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+                    candidate_streak >= 2 && elapsed_ok
+                }
+            };
+
+            if should_update {
+                displayed_move = Some(pv_move.to_string());
+                candidate_streak = 0;
+                last_update_at = Some(Instant::now());
+                if let Ok(mut st) = overlay_state.lock() {
+                    st.best_move = Some(pv_move.to_string());
+                    st.evaluation = eval;
+                    st.status = format!("Best: {} (d{})", pv_move, depth);
+                }
+                ctx.request_repaint();
+                ctx.request_repaint_of(overlay_id);
+            }
+        },
+    );
+
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
 
     match analysis_res {
         Ok(analysis) => {
@@ -1109,6 +1207,36 @@ fn square_center(board_rect: Rect, row: usize, col: usize) -> Pos2 {
     square_rect(board_rect, row, col).center()
 }
 
+fn is_pawn_promotion(fen: &str, uci: &str) -> bool {
+    if !uci.is_ascii() || uci.len() < 5 {
+        return false;
+    }
+    let bytes = uci.as_bytes();
+    let promo = bytes[4].to_ascii_lowercase();
+    if !matches!(promo, b'q' | b'r' | b'b' | b'n') {
+        return false;
+    }
+    let Some(from_file) = bytes[0].checked_sub(b'a').filter(|&f| f < 8) else {
+        return false;
+    };
+    let Some(from_rank) = bytes[1].checked_sub(b'1').filter(|&r| r < 8) else {
+        return false;
+    };
+    let Some(to_rank) = bytes[3].checked_sub(b'1').filter(|&r| r < 8) else {
+        return false;
+    };
+    let Some(board) = parse_board(fen) else {
+        return false;
+    };
+    let from_row = (7 - from_rank) as usize;
+    let from_col = from_file as usize;
+    match board[from_row][from_col] {
+        Some('P') => to_rank == 7,
+        Some('p') => to_rank == 0,
+        _ => false,
+    }
+}
+
 fn promotion_label(uci: &str) -> Option<&'static str> {
     match uci.as_bytes().get(4).map(|b| b.to_ascii_lowercase()) {
         Some(b'q') => Some("Promote: Queen"),
@@ -1143,4 +1271,22 @@ fn draw_move_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32
         color,
         Stroke::NONE,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_pawn_promotion() {
+        let pawn_on_e7 = "8/4P3/8/8/8/8/8/4K2k w - - 0 1";
+        assert!(is_pawn_promotion(pawn_on_e7, "e7e8q"));
+        assert!(!is_pawn_promotion(pawn_on_e7, "e7e8"));
+
+        let rook_on_e7 = "8/4R3/8/8/8/8/8/4K2k w - - 0 1";
+        assert!(!is_pawn_promotion(rook_on_e7, "e7e8q"));
+
+        let pawn_on_e2 = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1";
+        assert!(!is_pawn_promotion(pawn_on_e2, "e2e4q"));
+    }
 }

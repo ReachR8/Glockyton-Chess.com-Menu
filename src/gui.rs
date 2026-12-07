@@ -12,8 +12,8 @@ use crate::themes::{AppPreferences, ArrowShape, HighlightStyle, ThemePalette, Th
 use crate::ui_widgets::{self, IconKind, UiPalette};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
-    TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
-    resolve_asset_path, resolve_writable_path,
+    TemplateSet, VisionConfig, auto_detect_board, is_valid_fen, resolve_asset_path,
+    resolve_writable_path,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, TextureHandle,
@@ -107,7 +107,6 @@ pub struct ChessCoachApp {
     snip_backdrop: Option<SnipBackdrop>,
     snip_start: Option<Pos2>,
     snip_current: Option<Pos2>,
-    pending_calibrate_at: Option<Instant>,
     stop_flag: Option<Arc<AtomicBool>>,
     overlay_state: Arc<Mutex<OverlayState>>,
     bg_texture: Option<TextureHandle>,
@@ -215,7 +214,6 @@ impl Default for ChessCoachApp {
             snip_backdrop: None,
             snip_start: None,
             snip_current: None,
-            pending_calibrate_at: None,
             stop_flag: None,
             overlay_state: Arc::new(Mutex::new(OverlayState {
                 status: "Ready".to_string(),
@@ -1373,30 +1371,6 @@ impl eframe::App for ChessCoachApp {
             {
                 let need_book = session.tier != "lite_1d" && self.paid_openings.len() <= 1;
                 self.begin_session_refresh(&ctx, need_book);
-            }
-        }
-
-        // Execute delayed template capture after the snipping overlay has closed
-        if let Some(when) = self.pending_calibrate_at {
-            if Instant::now() >= when {
-                self.pending_calibrate_at = None;
-                let result = self
-                    .config
-                    .save(resolve_writable_path(DEFAULT_CONFIG_PATH))
-                    .and_then(|_| {
-                        calibrate_starting_position(
-                            &self.config,
-                            resolve_writable_path(DEFAULT_TEMPLATES_DIR),
-                        )
-                    });
-                if let Ok(mut st) = self.overlay_state.lock() {
-                    st.status = match result {
-                        Ok(()) => "Calibrated & saved templates!".to_string(),
-                        Err(err) => format!("Calibration error: {}", err),
-                    };
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(30));
             }
         }
 
@@ -2609,119 +2583,6 @@ impl eframe::App for ChessCoachApp {
                                         {
                                             self.lock_session("Signed out.".to_string(), true);
                                         }
-                                    },
-                                );
-
-                                ui.add_space(8.0);
-                                ui_widgets::glass_card(
-                                    ui,
-                                    &ui_pal,
-                                    14,
-                                    egui::Margin::same(12),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new("ENGINE & BOARD SETUP")
-                                                .size(11.0)
-                                                .strong()
-                                                .color(ui_pal.muted),
-                                        );
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Think ms")
-                                                    .size(12.0)
-                                                    .color(ui_pal.text),
-                                            );
-                                            if ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.movetime_ms,
-                                                    MIN_MOVETIME_MS..=session.max_movetime_ms,
-                                                ))
-                                                .changed()
-                                            {
-                                                self.movetime_shared
-                                                    .store(self.movetime_ms, Ordering::Relaxed);
-                                                self.sync_prefs(true);
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            for (lbl, ms) in [("1s", 1000u16), ("3s", 3000u16)] {
-                                                let allowed = ms <= session.max_movetime_ms;
-                                                let resp = ui_widgets::glass_chip_button(
-                                                    ui, lbl, allowed, &ui_pal,
-                                                );
-                                                if !allowed {
-                                                    resp.on_disabled_hover_text(
-                                                        "Paid tier required",
-                                                    );
-                                                } else if resp.clicked() {
-                                                    self.movetime_ms = ms;
-                                                    self.movetime_shared
-                                                        .store(ms, Ordering::Relaxed);
-                                                    self.sync_prefs(true);
-                                                }
-                                            }
-                                            if ui_widgets::glass_chip_button(
-                                                ui,
-                                                "Capture Templates",
-                                                true,
-                                                &ui_pal,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.stop_watching();
-                                                self.pending_calibrate_at = Some(
-                                                    Instant::now() + Duration::from_millis(100),
-                                                );
-                                            }
-                                        });
-
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("X")
-                                                    .size(11.5)
-                                                    .color(ui_pal.muted),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut self.config.board_region.x)
-                                                    .speed(2),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("Y")
-                                                    .size(11.5)
-                                                    .color(ui_pal.muted),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut self.config.board_region.y)
-                                                    .speed(2),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("W")
-                                                    .size(11.5)
-                                                    .color(ui_pal.muted),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(
-                                                    &mut self.config.board_region.width,
-                                                )
-                                                .range(64..=4096)
-                                                .speed(2),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new("H")
-                                                    .size(11.5)
-                                                    .color(ui_pal.muted),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(
-                                                    &mut self.config.board_region.height,
-                                                )
-                                                .range(64..=4096)
-                                                .speed(2),
-                                            );
-                                        });
                                     },
                                 );
                             });

@@ -31,11 +31,17 @@ pub fn resolve_asset_path(rel: &str) -> PathBuf {
     PathBuf::from(rel)
 }
 
-/// Resolves a writable config/template path next to the executable when running
-/// in a portable bundle (where `assets/` sits beside the `.exe`), otherwise CWD.
+/// Resolves a writable config/template path next to the executable in release
+/// builds (portable bundle), or in CWD during debug development unless `assets/`
+/// sits beside the binary.
 pub fn resolve_writable_path(rel: &str) -> PathBuf {
     let clean = rel.strip_prefix("./").unwrap_or(rel);
     if let Some(dir) = exe_dir() {
+        #[cfg(not(debug_assertions))]
+        {
+            return dir.join(clean);
+        }
+        #[cfg(debug_assertions)]
         if dir.join("assets").is_dir() {
             return dir.join(clean);
         }
@@ -736,6 +742,60 @@ pub struct TemplateSet {
 }
 
 impl TemplateSet {
+    /// Loads all 14 encrypted templates directly from the embedded asset vault into RAM,
+    /// zeroizing each temporary PNG buffer immediately after decoding.
+    pub fn load_embedded() -> Result<Self, Box<dyn Error>> {
+        use zeroize::Zeroize;
+
+        let mut templates = HashMap::with_capacity(SquareLabel::ALL.len());
+        for label in SquareLabel::ALL {
+            let name = label.template_name();
+            let mut png_bytes = crate::vault::decrypt_template_png(name)
+                .ok_or_else(|| format!("embedded template '{}' failed integrity check", name))?;
+            let decoded = image::load_from_memory(&png_bytes);
+            png_bytes.zeroize();
+            let img = decoded
+                .map_err(|e| format!("failed to decode embedded template '{}': {}", name, e))?
+                .to_rgba8();
+
+            let resized = if img.width() == TEMPLATE_SIZE && img.height() == TEMPLATE_SIZE {
+                img
+            } else {
+                imageops::resize(&img, TEMPLATE_SIZE, TEMPLATE_SIZE, FilterType::Triangle)
+            };
+            templates.insert(label, PreparedSquare::from_image(&resized));
+        }
+
+        let light_luma = templates
+            .get(&SquareLabel::EmptyLight)
+            .map(|t| t.bg_luma)
+            .unwrap_or(220.0);
+        let dark_luma = templates
+            .get(&SquareLabel::EmptyDark)
+            .map(|t| t.bg_luma)
+            .unwrap_or(120.0);
+
+        Ok(Self {
+            templates,
+            empty_luma_midpoint: (light_luma + dark_luma) * 0.5,
+        })
+    }
+
+    /// Loads custom user-calibrated templates from `custom_dir` if all 14 files exist,
+    /// otherwise falls back seamlessly to the encrypted embedded templates.
+    pub fn load_preferred<P: AsRef<Path>>(custom_dir: P) -> Result<Self, Box<dyn Error>> {
+        let dir = custom_dir.as_ref();
+        let all_custom_present = SquareLabel::ALL
+            .iter()
+            .all(|label| dir.join(format!("{}.png", label.template_name())).is_file());
+        if all_custom_present {
+            if let Ok(custom) = Self::load(dir) {
+                return Ok(custom);
+            }
+        }
+        Self::load_embedded()
+    }
+
     /// Loads all 14 template PNGs from `templates_dir`.
     pub fn load<P: AsRef<Path>>(templates_dir: P) -> Result<Self, Box<dyn Error>> {
         let dir = templates_dir.as_ref();

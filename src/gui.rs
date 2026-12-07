@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 use xcap::Monitor;
+use zeroize::Zeroize;
 
 const BRILLIANT_DISPLAY_DURATION: Duration = Duration::from_secs(3);
 const DEFAULT_BULLET_MOVETIME_MS: u16 = 50;
@@ -86,6 +87,8 @@ pub struct ChessCoachApp {
     pending_calibrate_at: Option<Instant>,
     stop_flag: Option<Arc<AtomicBool>>,
     overlay_state: Arc<Mutex<OverlayState>>,
+    bg_texture: Option<TextureHandle>,
+    bg_checked: bool,
     license_session: Option<LicenseSession>,
     license_shared: Arc<Mutex<Option<LicenseSession>>>,
     saved_session: Option<SavedSession>,
@@ -194,6 +197,8 @@ impl Default for ChessCoachApp {
                 status: "Ready".to_string(),
                 ..Default::default()
             })),
+            bg_texture: None,
+            bg_checked: false,
             license_session: None,
             license_shared: Arc::new(Mutex::new(None)),
             saved_session: None,
@@ -213,8 +218,9 @@ impl Default for ChessCoachApp {
 }
 
 impl ChessCoachApp {
-    fn begin_account_login(&mut self, ctx: &egui::Context, username: String, password: String) {
+    fn begin_account_login(&mut self, ctx: &egui::Context, username: String, mut password: String) {
         if self.license_checking {
+            password.zeroize();
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -224,6 +230,7 @@ impl ChessCoachApp {
         self.license_rx = Some(rx);
         thread::spawn(move || {
             let login_res = license::login_account_online(&username, &password);
+            password.zeroize();
             let (result, saved_session, paid_openings) = match login_res {
                 Ok((sess, token)) => {
                     let saved = SavedSession {
@@ -360,7 +367,7 @@ impl ChessCoachApp {
         }
         self.license_session = None;
         self.saved_session = None;
-        self.password_input.clear();
+        self.password_input.zeroize();
         self.last_heartbeat_at = None;
         self.heartbeat_failures = 0;
         self.license_status = reason;
@@ -385,11 +392,11 @@ impl ChessCoachApp {
         let config = self.config;
         let _ = config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
 
-        let templates = match TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR)) {
+        let templates = match TemplateSet::load_preferred(resolve_asset_path(DEFAULT_TEMPLATES_DIR)) {
             Ok(t) => t,
             Err(_) => {
                 if let Ok(mut st) = self.overlay_state.lock() {
-                    st.status = "Missing piece templates in assets/templates (extract full ZIP or click Capture Templates).".to_string();
+                    st.status = "Failed to load piece templates (click Templates to calibrate).".to_string();
                 }
                 return;
             }
@@ -1135,10 +1142,11 @@ impl eframe::App for ChessCoachApp {
             }
         }
 
-        if license::is_debugger_attached() {
+        if license::is_environment_tampered() {
             if self.license_session.is_some() {
                 self.lock_session("Security violation detected.".to_string(), false);
             }
+            std::process::exit(1);
         } else if let Some(ref session) = self.license_session {
             if session.is_locally_expired() {
                 let clear = session.expires_at.is_some_and(|e| session.effective_now() >= e);
@@ -1177,11 +1185,51 @@ impl eframe::App for ChessCoachApp {
             }
         }
 
+        if !self.bg_checked {
+            self.bg_checked = true;
+            if let Some(mut bg_bytes) = crate::vault::decrypt_menu_bg() {
+                if let Ok(decoded) = image::load_from_memory(&bg_bytes) {
+                    let rgba = decoded.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    self.bg_texture = Some(ctx.load_texture(
+                        "menu_bg",
+                        color_image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                bg_bytes.zeroize();
+            }
+        }
+
         let panel_frame = egui::Frame::NONE
             .fill(Color32::from_rgb(12, 14, 18))
             .inner_margin(egui::Margin::same(12));
 
         egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+            let full_rect = ui.ctx().content_rect();
+            if let Some(ref tex) = self.bg_texture {
+                let tex_size = tex.size_vec2();
+                let panel_ar = full_rect.width() / full_rect.height().max(1.0);
+                let tex_ar = tex_size.x / tex_size.y.max(1.0);
+                let uv = if tex_ar > panel_ar {
+                    let w = panel_ar / tex_ar;
+                    let pad = (1.0 - w) * 0.5;
+                    Rect::from_min_max(Pos2::new(pad, 0.0), Pos2::new(1.0 - pad, 1.0))
+                } else {
+                    let h = tex_ar / panel_ar;
+                    let pad = (1.0 - h) * 0.15;
+                    Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, (pad + h).min(1.0)))
+                };
+                ui.painter()
+                    .image(tex.id(), full_rect, uv, Color32::WHITE);
+                ui.painter().rect_filled(
+                    full_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(10, 12, 16, 70),
+                );
+            }
+
             let Some(session) = self.license_session.clone() else {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 165))
@@ -1267,7 +1315,7 @@ impl eframe::App for ChessCoachApp {
                             && !self.license_checking
                         {
                             let u = self.username_input.trim().to_string();
-                            let p = self.password_input.clone();
+                            let p = std::mem::take(&mut self.password_input);
                             self.begin_account_login(&ctx, u, p);
                         }
 

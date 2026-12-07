@@ -5,7 +5,11 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+#[cfg(all(windows, not(debug_assertions)))]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 pub const DEFAULT_SESSION_PATH: &str = "session.json";
@@ -73,6 +77,140 @@ fn reconstruct_verifying_key() -> Result<VerifyingKey, LicenseError> {
 }
 
 #[cfg(all(windows, not(debug_assertions)))]
+const RE_TOOLS_ENC: &[&[u8]] = &[
+    &[21, 182, 167, 194, 219, 171, 241, 151, 125, 125],
+    &[21, 179, 161, 194, 219, 171, 241, 151, 125, 125],
+    &[2, 236, 255, 223, 221, 174, 184, 220, 96, 96, 78],
+    &[26, 233, 253, 194, 219, 171, 241, 151, 125, 125],
+    &[4, 228, 242, 136, 220, 180, 186],
+    &[4, 228, 242, 144, 141, 226, 186, 138, 96],
+    &[4, 228, 242, 193, 151, 169, 167, 151],
+    &[4, 228, 242, 193, 143, 248, 241, 151, 125, 125],
+    &[14, 232, 246, 199, 205, 169, 177, 149, 108, 118, 78],
+    &[29, 242, 252, 197, 220, 191, 172, 154, 100, 123, 64, 91, 35, 74, 18, 242, 248],
+    &[30, 249, 224, 210, 220, 161, 182, 156, 99, 119, 89, 83, 52, 22, 89, 239, 229, 213],
+    &[5, 244, 231, 214, 221, 169, 189, 135, 98, 127, 78, 76],
+    &[11, 233, 247, 194, 213, 169, 173, 220, 96, 96, 78],
+    &[14, 232, 242, 212, 213, 169, 172, 220, 96, 96, 78],
+    &[0, 233, 231, 203, 201, 190, 176, 138, 124, 54, 78, 70, 52],
+    &[9, 238, 224, 214, 192, 226, 186, 138, 96],
+];
+
+static CODE_BASELINE: OnceLock<[u8; 32]> = OnceLock::new();
+static LAST_TOOL_SCAN_SECS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn decode_tool_name(enc: &[u8]) -> String {
+    let mut bytes: Vec<u8> = enc
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ 0x6Du8.wrapping_add((i as u8).wrapping_mul(19)))
+        .collect();
+    let s = String::from_utf8(bytes.clone()).unwrap_or_default();
+    bytes.zeroize();
+    s
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn hash_critical_code() -> ([u8; 32], bool) {
+    let fns: [usize; 4] = [
+        reconstruct_verifying_key as *const () as usize,
+        verify_ed25519_sig as *const () as usize,
+        verify_payload_with_key as *const () as usize,
+        LicenseSession::verify_live_lease as *const () as usize,
+    ];
+    let mut hasher = Sha256::new();
+    let mut patched = false;
+    for addr in fns {
+        let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, 48) };
+        if matches!(slice[0], 0xCC | 0xC3 | 0xE9 | 0xEB) {
+            patched = true;
+        }
+        hasher.update(slice);
+    }
+    (hasher.finalize().into(), patched)
+}
+
+pub fn init_security_baseline() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        let (digest, _) = hash_critical_code();
+        let _ = CODE_BASELINE.set(digest);
+    }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn verify_code_integrity() -> bool {
+    let (digest, patched) = hash_critical_code();
+    if patched {
+        return false;
+    }
+    if let Some(expected) = CODE_BASELINE.get() {
+        digest
+            .iter()
+            .zip(expected.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    } else {
+        let _ = CODE_BASELINE.set(digest);
+        true
+    }
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn is_re_tool_running(force: bool) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if !force {
+        let prev = LAST_TOOL_SCAN_SECS.load(Ordering::Relaxed);
+        if now_s.saturating_sub(prev) < 5 {
+            return false;
+        }
+    }
+    LAST_TOOL_SCAN_SECS.store(now_s, Ordering::Relaxed);
+
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+
+    let mut entry = PROCESSENTRY32W::default();
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = false;
+
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        let targets: Vec<String> = RE_TOOLS_ENC.iter().map(|e| decode_tool_name(e)).collect();
+        loop {
+            let nul = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let proc_name = String::from_utf16_lossy(&entry.szExeFile[..nul]).to_ascii_lowercase();
+            if targets.iter().any(|t| proc_name == *t || proc_name.contains(t.as_str())) {
+                found = true;
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
 pub fn is_debugger_attached() -> bool {
     use windows::Win32::System::Diagnostics::Debug::{
         CheckRemoteDebuggerPresent, IsDebuggerPresent,
@@ -95,7 +233,29 @@ pub fn is_debugger_attached() -> bool {
 }
 
 #[cfg(not(all(windows, not(debug_assertions))))]
+#[allow(dead_code)]
 pub fn is_debugger_attached() -> bool {
+    false
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+pub fn is_environment_tampered() -> bool {
+    is_debugger_attached() || !verify_code_integrity() || is_re_tool_running(false)
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+pub fn is_environment_tampered() -> bool {
+    let _ = (&CODE_BASELINE, &LAST_TOOL_SCAN_SECS, SystemTime::now(), UNIX_EPOCH);
+    false
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn is_environment_tampered_strict() -> bool {
+    is_debugger_attached() || !verify_code_integrity() || is_re_tool_running(true)
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn is_environment_tampered_strict() -> bool {
     false
 }
 
@@ -131,7 +291,7 @@ impl LicenseSession {
     }
 
     pub fn verify_live_lease(&self) -> Result<(), String> {
-        if is_debugger_attached() {
+        if is_environment_tampered() {
             return Err("Security violation detected.".to_string());
         }
         let now = self.effective_now();
@@ -233,10 +393,126 @@ struct SignedBookPayload {
     openings: Vec<RuntimeOpening>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ProtectedSessionFile {
+    v: u8,
+    blob: String,
+}
+
+#[cfg(windows)]
+fn dpapi_entropy() -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"glk-dpapi-v1:");
+    h.update(compute_hwid().as_bytes());
+    h.finalize().into()
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
+
+    let mut entropy = dpapi_entropy();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy.len() as u32,
+        pbData: entropy.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    let res = unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    entropy.zeroize();
+
+    if res.is_err() || out_blob.pbData.is_null() {
+        return Err("Failed to encrypt session token.".to_string());
+    }
+    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+
+    let mut entropy = dpapi_entropy();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: ciphertext.len() as u32,
+        pbData: ciphertext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy.len() as u32,
+        pbData: entropy.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+
+    let res = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    entropy.zeroize();
+
+    if res.is_err() || out_blob.pbData.is_null() {
+        return None;
+    }
+    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }.to_vec();
+    unsafe {
+        std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as _)));
+    }
+    Some(out)
+}
+
 pub fn load_saved_session() -> Option<SavedSession> {
     let path = resolve_writable_path(DEFAULT_SESSION_PATH);
-    let content = fs::read_to_string(path).ok()?;
-    let saved: SavedSession = serde_json::from_str(&content).ok()?;
+    let content = fs::read_to_string(&path).ok()?;
+
+    let saved: SavedSession = if let Ok(env) = serde_json::from_str::<ProtectedSessionFile>(&content) {
+        if env.v != 2 {
+            return None;
+        }
+        let ct = hex::decode(env.blob.trim()).ok()?;
+        #[cfg(windows)]
+        let mut pt = dpapi_unprotect(&ct)?;
+        #[cfg(not(windows))]
+        let mut pt = ct;
+        let parsed = serde_json::from_slice::<SavedSession>(&pt).ok();
+        pt.zeroize();
+        parsed?
+    } else {
+        // Legacy plaintext session: migrate immediately to DPAPI encrypted storage on next save
+        let legacy: SavedSession = serde_json::from_str(&content).ok()?;
+        let _ = save_session(&legacy);
+        legacy
+    };
+
     if saved.username.trim().is_empty()
         || saved.session_token.trim().is_empty()
         || saved.session_id.trim().is_empty()
@@ -248,8 +524,18 @@ pub fn load_saved_session() -> Option<SavedSession> {
 
 pub fn save_session(saved: &SavedSession) -> Result<(), String> {
     let path = resolve_writable_path(DEFAULT_SESSION_PATH);
-    let json = serde_json::to_string_pretty(saved)
+    let mut plain = serde_json::to_vec(saved)
         .map_err(|e| format!("Serialize session failed: {e}"))?;
+    #[cfg(windows)]
+    let protected = dpapi_protect(&plain);
+    #[cfg(not(windows))]
+    let protected: Result<Vec<u8>, String> = Ok(plain.clone());
+    plain.zeroize();
+
+    let blob = hex::encode(protected?);
+    let wrapper = ProtectedSessionFile { v: 2, blob };
+    let json = serde_json::to_string_pretty(&wrapper)
+        .map_err(|e| format!("Serialize protected session failed: {e}"))?;
     fs::write(path, json).map_err(|e| format!("Failed to save session.json: {e}"))
 }
 
@@ -448,8 +734,8 @@ pub fn login_account_online(
     username: &str,
     password: &str,
 ) -> Result<(LicenseSession, String), LicenseError> {
-    if is_debugger_attached() {
-        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    if is_environment_tampered_strict() {
+        return Err(LicenseError::Rejected("Security environment violation detected.".into()));
     }
     let uname = username.trim();
     if uname.is_empty() || password.is_empty() {
@@ -515,8 +801,8 @@ pub fn refresh_session_online(
     session_token: &str,
     session_id: &str,
 ) -> Result<LicenseSession, LicenseError> {
-    if is_debugger_attached() {
-        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    if is_environment_tampered_strict() {
+        return Err(LicenseError::Rejected("Security environment violation detected.".into()));
     }
     let hwid = compute_hwid();
     let nonce = generate_nonce()?;
@@ -574,8 +860,8 @@ pub fn fetch_paid_openings_online(
     session_token: &str,
     session_id: &str,
 ) -> Result<Vec<RuntimeOpening>, LicenseError> {
-    if is_debugger_attached() {
-        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    if is_environment_tampered_strict() {
+        return Err(LicenseError::Rejected("Security environment violation detected.".into()));
     }
     let hwid = compute_hwid();
     let nonce = generate_nonce()?;
@@ -711,5 +997,16 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
         assert!(h1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_dpapi_session_roundtrip() {
+        let secret = br#"{"username":"alice","session_token":"tok123","session_id":"sid456"}"#;
+        let ct = dpapi_protect(secret).expect("dpapi protect");
+        assert_ne!(ct.as_slice(), secret);
+        assert!(!String::from_utf8_lossy(&ct).contains("tok123"));
+        let pt = dpapi_unprotect(&ct).expect("dpapi unprotect");
+        assert_eq!(pt.as_slice(), secret);
     }
 }

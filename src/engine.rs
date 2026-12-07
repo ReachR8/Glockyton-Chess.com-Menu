@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
@@ -10,8 +11,26 @@ use std::time::Duration;
 pub const DEFAULT_STOCKFISH_PATH: &str = "./assets/stockfish/stockfish.exe";
 const STOCKFISH_RELEASE_URL: &str =
     "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-windows-x86-64-universal.zip";
+const EXPECTED_STOCKFISH_ZIP_SHA256: &str =
+    "3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7";
+const EXPECTED_STOCKFISH_EXE_SHA256: &str =
+    "45bc8e4969147db9c2eb533810637994619bff0eacc81ccfd9854394901bcbd0";
 pub const MIN_ELO: u16 = 1320;
 pub const MAX_ELO: u16 = 3190;
+
+fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
 pub fn stockfish_exists() -> bool {
     crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH).is_file()
@@ -20,6 +39,15 @@ pub fn stockfish_exists() -> bool {
 pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
     let existing = crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH);
     if existing.is_file() {
+        #[cfg(not(debug_assertions))]
+        {
+            if let Ok(digest) = sha256_file_hex(&existing) {
+                if digest == EXPECTED_STOCKFISH_EXE_SHA256 {
+                    return Ok(existing);
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
         return Ok(existing);
     }
 
@@ -40,12 +68,17 @@ pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
         .call()
         .map_err(|e| format!("Stockfish download failed: {e}"))?;
 
-    let mut zip_bytes = Vec::with_capacity(48 * 1024 * 1024);
+    let mut zip_bytes = Vec::with_capacity(82 * 1024 * 1024);
     resp.body_mut()
         .as_reader()
         .take(150 * 1024 * 1024)
         .read_to_end(&mut zip_bytes)
         .map_err(|e| format!("Failed reading Stockfish archive: {e}"))?;
+
+    let zip_sha = hex::encode(Sha256::digest(&zip_bytes));
+    if zip_sha != EXPECTED_STOCKFISH_ZIP_SHA256 {
+        return Err("Stockfish download integrity check failed (SHA-256 mismatch).".to_string());
+    }
 
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("Invalid Stockfish archive: {e}"))?;
@@ -75,6 +108,13 @@ pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
     if !extracted {
         let _ = fs::remove_file(&tmp_dest);
         return Err("Stockfish executable not found in release archive.".to_string());
+    }
+
+    let exe_sha = sha256_file_hex(&tmp_dest)
+        .map_err(|e| format!("Failed verifying extracted stockfish.exe: {e}"))?;
+    if exe_sha != EXPECTED_STOCKFISH_EXE_SHA256 {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err("Extracted Stockfish binary failed SHA-256 verification.".to_string());
     }
 
     if dest.exists() {
@@ -123,7 +163,18 @@ pub struct StockfishEngine {
 impl StockfishEngine {
     /// Spawns the Stockfish executable at `./assets/stockfish/stockfish.exe`.
     pub fn spawn() -> io::Result<Self> {
-        Self::spawn_from_path(crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH))
+        let path = crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH);
+        #[cfg(not(debug_assertions))]
+        {
+            let digest = sha256_file_hex(&path)?;
+            if digest != EXPECTED_STOCKFISH_EXE_SHA256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Stockfish binary integrity check failed",
+                ));
+            }
+        }
+        Self::spawn_from_path(path)
     }
 
     /// Spawns the Stockfish executable from a custom path with piped stdin and stdout.

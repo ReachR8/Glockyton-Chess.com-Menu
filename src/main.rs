@@ -5,11 +5,16 @@ mod engine;
 mod gui;
 mod license;
 mod openings;
+mod vault;
 mod vision;
 
 use std::process;
 
 fn main() {
+    license::init_security_baseline();
+    if license::is_environment_tampered() {
+        process::exit(1);
+    }
     if let Err(err) = run() {
         eprintln!("Error: {}", err);
         process::exit(1);

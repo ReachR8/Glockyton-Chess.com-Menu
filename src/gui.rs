@@ -211,11 +211,11 @@ impl ChessCoachApp {
         self.max_elo_shared.store(session.max_elo, Ordering::Relaxed);
         self.max_movetime_shared
             .store(session.max_movetime_ms, Ordering::Relaxed);
-        let is_normal = session.tier != "lite_1d";
+        let is_paid = session.tier != "lite_1d";
         if let Ok(mut guard) = self.opening_shared.lock() {
-            guard.allow_openings = is_normal;
+            guard.allow_openings = is_paid;
         }
-        if !is_normal {
+        if !is_paid {
             self.show_opening_search = false;
         }
         if self.elo > session.max_elo {
@@ -1166,9 +1166,9 @@ impl eframe::App for ChessCoachApp {
                     });
                 });
 
-            let is_normal_tier = session.tier != "lite_1d";
+            let is_paid_tier = session.tier != "lite_1d";
 
-            if self.show_opening_search && is_normal_tier {
+            if self.show_opening_search && is_paid_tier {
                 ui.add_space(6.0);
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 225))
@@ -1419,7 +1419,7 @@ impl eframe::App for ChessCoachApp {
                                 egui::Button::selectable(selected, label),
                             );
                             if !allowed {
-                                resp.on_disabled_hover_text("Normal tier required");
+                                resp.on_disabled_hover_text("Paid tier required");
                             } else if resp.clicked() {
                                 self.movetime_ms = ms;
                                 self.movetime_shared.store(ms, Ordering::Relaxed);
@@ -1453,7 +1453,7 @@ impl eframe::App for ChessCoachApp {
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.label("Opening");
-                        if is_normal_tier {
+                        if is_paid_tier {
                             let active_id = self.opening_prefs.id_for(self.config.player_color);
                             let label = openings::find_opening(active_id)
                                 .map(|o| {
@@ -1486,9 +1486,9 @@ impl eframe::App for ChessCoachApp {
                         } else {
                             let locked_btn = ui.add_enabled(
                                 false,
-                                egui::Button::new("Engine Best (Normal Only)"),
+                                egui::Button::new("Engine Best (Paid Only)"),
                             );
-                            locked_btn.on_disabled_hover_text("Normal tier required");
+                            locked_btn.on_disabled_hover_text("Paid tier required");
                         }
                     });
 
@@ -1499,7 +1499,7 @@ impl eframe::App for ChessCoachApp {
                             egui::Button::new("Auto Detect"),
                         );
                         if !session.allow_auto_detect {
-                            auto_resp.on_disabled_hover_text("Normal tier required");
+                            auto_resp.on_disabled_hover_text("Paid tier required");
                         } else if auto_resp.clicked() {
                             self.stop_watching();
                             match auto_detect_board() {

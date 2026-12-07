@@ -2750,6 +2750,10 @@ pub fn run_gui() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: ViewportBuilder::default()
             .with_title("Glockyton External Chess.com")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon.png"))
+                    .expect("valid app icon"),
+            )
             .with_decorations(false)
             .with_transparent(true)
             .with_inner_size([376.0, 620.0])

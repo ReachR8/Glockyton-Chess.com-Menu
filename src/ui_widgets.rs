@@ -73,21 +73,28 @@ pub fn draw_icon(
     let stroke = Stroke::new(1.5, color);
     match kind {
         IconKind::AppLogo => {
-            // Geometric Knight profile silhouette for Glockyton
-            let knight = vec![
-                Pos2::new(center.x - r * 0.48, center.y + r * 0.58),
-                Pos2::new(center.x - r * 0.25, center.y - r * 0.02),
-                Pos2::new(center.x - r * 0.56, center.y - r * 0.08),
-                Pos2::new(center.x - r * 0.14, center.y - r * 0.68),
-                Pos2::new(center.x + r * 0.24, center.y - r * 0.44),
-                Pos2::new(center.x + r * 0.52, center.y + r * 0.58),
+            // Penrose triangle matching glockyton.cc website logo (64x64 viewBox)
+            let p = |x: f32, y: f32| {
+                Pos2::new(
+                    center.x + (x - 32.0) / 28.0 * r,
+                    center.y + (y - 32.0) / 28.0 * r,
+                )
+            };
+            let arm_btm = vec![
+                p(11.0, 53.2), p(53.0, 53.2), p(56.5, 47.1),
+                p(21.5, 47.1), p(32.0, 29.0), p(28.5, 22.9),
             ];
-            painter.add(Shape::convex_polygon(knight, color, Stroke::NONE));
-            let base = Rect::from_center_size(
-                Pos2::new(center.x, center.y + r * 0.68),
-                Vec2::new(r * 1.18, r * 0.22),
-            );
-            painter.rect_filled(base, CornerRadius::same(2), color);
+            let arm_rgt = vec![
+                p(56.5, 47.1), p(35.5, 10.8), p(28.5, 10.8),
+                p(46.0, 41.1), p(25.0, 41.1), p(21.5, 47.1),
+            ];
+            let arm_lft = vec![
+                p(28.5, 10.8), p(7.5, 47.1), p(11.0, 53.2),
+                p(28.5, 22.9), p(39.0, 41.1), p(46.0, 41.1),
+            ];
+            painter.add(Shape::convex_polygon(arm_btm, Color32::from_rgb(15, 118, 110), Stroke::NONE));
+            painter.add(Shape::convex_polygon(arm_rgt, Color32::from_rgb(94, 234, 212), Stroke::NONE));
+            painter.add(Shape::convex_polygon(arm_lft, color, Stroke::NONE));
         }
         IconKind::Play => {
             // Chess pawn silhouette

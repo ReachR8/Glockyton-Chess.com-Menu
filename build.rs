@@ -80,6 +80,13 @@ fn format_byte_slice(bytes: &[u8]) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=assets/templates");
     println!("cargo:rerun-if-changed=assets/menu_bg.jpg");
+    println!("cargo:rerun-if-changed=assets/app_icon.ico");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winres::WindowsResource::new();
+        res.set_icon("assets/app_icon.ico");
+        res.compile().expect("compile Windows icon resource");
+    }
 
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");

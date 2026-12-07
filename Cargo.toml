@@ -21,6 +21,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 sha2 = "0.10"
+winres = "0.1"
 
 [profile.release]
 opt-level = 3

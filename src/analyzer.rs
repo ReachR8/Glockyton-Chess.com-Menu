@@ -181,9 +181,9 @@ impl MoveAnalyzer {
         let material_after = material_balance(current_fen, self.player_color);
         let material_delta = material_after - material_before;
 
-        let piece_exposed_to_capture = parse_board(current_fen)
-            .map(|board| has_exposed_or_undefended_piece(&board, self.player_color))
-            .unwrap_or(false);
+        let piece_exposed_to_capture = parse_board(&prev_fen).zip(parse_board(current_fen))
+            .is_some_and(|(before, after)| newly_exposed_piece(&before, &after, self.player_color));
+        self.previous_fen = Some(current_fen.to_string());
 
         let before_fen = with_active_color(&prev_fen, self.player_color);
         let after_fen = with_active_color(current_fen, opponent(self.player_color));
@@ -212,7 +212,10 @@ impl MoveAnalyzer {
         // - before_fen has player to move -> keep sign
         // - after_fen has opponent to move -> negate sign
         let eval_before = top_before.eval;
-        let eval_after = after_analysis.evaluation.map(negate_eval);
+        let eval_after = match (after_analysis.best_move.as_str(), after_analysis.evaluation) {
+            ("(none)", Some(EvalScore::Mate(0))) => Some(EvalScore::Mate(1)),
+            (_, score) => score.map(negate_eval),
+        };
 
         let (rating, cp_loss, accuracy) = classify_move(
             played_move.as_deref(),
@@ -225,8 +228,6 @@ impl MoveAnalyzer {
             is_book,
         );
         let is_brilliant = rating == MoveRating::Brilliant;
-
-        self.previous_fen = Some(current_fen.to_string());
 
         Ok(Some(MoveAnalysis {
             played_move,
@@ -467,14 +468,16 @@ pub fn parse_board(fen: &str) -> Option<[[Option<char>; 8]; 8]> {
     for (r, rank_str) in ranks.iter().enumerate() {
         let mut c = 0usize;
         for ch in rank_str.chars() {
-            if let Some(digit) = ch.to_digit(10) {
-                c += digit as usize;
-            } else {
+            if matches!(ch, '1'..='8') {
+                c += (ch as u8 - b'0') as usize;
+            } else if "prnbqkPRNBQK".contains(ch) {
                 if c >= 8 {
                     return None;
                 }
                 board[r][c] = Some(ch);
                 c += 1;
+            } else {
+                return None;
             }
         }
         if c != 8 {
@@ -530,6 +533,21 @@ pub fn infer_uci_move(prev_fen: &str, curr_fen: &str, mover: PlayerColor) -> Opt
     if vacated.len() == 2 && arrived.len() == 2 {
         let king_from = vacated.iter().find(|(_, _, p)| p.eq_ignore_ascii_case(&'K'))?;
         let king_to = arrived.iter().find(|(_, _, p)| p.eq_ignore_ascii_case(&'K'))?;
+        let row = if matches!(mover, PlayerColor::White) { 7 } else { 0 };
+        if (king_from.0, king_from.1) != (row, 4) || king_to.0 != row || !matches!(king_to.1, 2 | 6) {
+            return None;
+        }
+        let (rook_from, rook_to) = if king_to.1 == 2 { (0, 3) } else { (7, 5) };
+        let rook = if row == 7 { 'R' } else { 'r' };
+        let mut expected = prev;
+        if prev[row][rook_from] != Some(rook) || prev[row][king_to.1].is_some() || prev[row][rook_to].is_some() {
+            return None;
+        }
+        expected[row][4] = None;
+        expected[row][rook_from] = None;
+        expected[row][king_to.1] = Some(king_from.2);
+        expected[row][rook_to] = Some(rook);
+        if expected != curr { return None; }
         return Some(format!(
             "{}{}",
             square_name(king_from.0, king_from.1),
@@ -540,6 +558,33 @@ pub fn infer_uci_move(prev_fen: &str, curr_fen: &str, mover: PlayerColor) -> Opt
     if vacated.len() == 1 && arrived.len() == 1 {
         let (fr, fc, fp) = vacated[0];
         let (tr, tc, tp) = arrived[0];
+        let mut expected = prev;
+        expected[fr][fc] = None;
+        expected[tr][tc] = Some(tp);
+        if fp.eq_ignore_ascii_case(&'P') {
+            let white = matches!(mover, PlayerColor::White);
+            let forward = if white { fr as i32 - tr as i32 } else { tr as i32 - fr as i32 };
+            let promotion = tr == if white { 0 } else { 7 };
+            if promotion && !"QRBN".contains(tp.to_ascii_uppercase()) || !promotion && fp != tp {
+                return None;
+            }
+            if fc == tc {
+                let double = forward == 2 && fr == if white { 6 } else { 1 }
+                    && prev[(fr + tr) / 2][fc].is_none();
+                if prev[tr][tc].is_some() || (forward != 1 && !double) { return None; }
+            } else {
+                if fc.abs_diff(tc) != 1 || forward != 1 { return None; }
+                if prev[tr][tc].is_none() {
+                    if fr != if white { 3 } else { 4 } || prev[fr][tc] != Some(if white { 'p' } else { 'P' }) {
+                        return None;
+                    }
+                    expected[fr][tc] = None;
+                }
+            }
+        } else if fp != tp || !crate::explain::can_piece_reach_square(&prev, fr, fc, tr, tc, fp) {
+            return None;
+        }
+        if expected != curr { return None; }
         let mut uci = format!("{}{}", square_name(fr, fc), square_name(tr, tc));
         if fp.eq_ignore_ascii_case(&'P') && !tp.eq_ignore_ascii_case(&'P') {
             uci.push(tp.to_ascii_lowercase());
@@ -552,8 +597,7 @@ pub fn infer_uci_move(prev_fen: &str, curr_fen: &str, mover: PlayerColor) -> Opt
 
 /// Returns true if any non-king piece of `side` (value >= 3) is attacked by the opponent and either
 /// undefended or attacked by a strictly lower-value opponent piece.
-pub fn has_exposed_or_undefended_piece(board: &[[Option<char>; 8]; 8], side: PlayerColor) -> bool {
-    let opp = opponent(side);
+fn newly_exposed_piece(before: &[[Option<char>; 8]; 8], board: &[[Option<char>; 8]; 8], side: PlayerColor) -> bool {
     for r in 0..8 {
         for c in 0..8 {
             let Some(piece) = board[r][c] else {
@@ -566,11 +610,13 @@ pub fn has_exposed_or_undefended_piece(board: &[[Option<char>; 8]; 8], side: Pla
             if val < 3 {
                 continue;
             }
-            if let Some(min_attacker_val) = lowest_attacker_value(board, r, c, opp) {
-                let defended = lowest_attacker_value(board, r, c, side).is_some();
-                if !defended || min_attacker_val < val {
-                    return true;
-                }
+            let exposed = |position: &[[Option<char>; 8]; 8]| {
+                lowest_attacker_value(position, r, c, opponent(side)).is_some_and(|attacker| {
+                    attacker < val || !is_square_attacked(position, r, c, side)
+                })
+            };
+            if exposed(board) && (before[r][c] != Some(piece) || !exposed(before)) {
+                return true;
             }
         }
     }
@@ -748,11 +794,24 @@ mod tests {
     }
 
     #[test]
+    fn infer_special_moves_and_reject_extra_disappearances() {
+        for (before, after, expected) in [
+            ("4k3/8/8/3pP3/8/8/8/4K3", "4k3/8/3P4/8/8/8/8/4K3", Some("e5d6")),
+            ("4k3/P7/8/8/8/8/8/4K3", "N3k3/8/8/8/8/8/8/4K3", Some("a7a8n")),
+            ("4k3/8/8/8/8/8/8/R3K3", "4k3/8/8/8/8/8/8/2KR4", Some("e1c1")),
+            ("4k3/8/8/3pP3/8/8/8/4K3", "4k3/8/4P3/8/8/8/8/4K3", None),
+        ] {
+            assert_eq!(infer_uci_move(before, after, PlayerColor::White).as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn test_exposed_piece_detection() {
         // White queen on d5 attacked by Black pawn on e6 (undefended and higher value)
         let fen = "4k3/8/4p3/3Q4/8/8/8/4K3 b - - 0 1";
         let board = parse_board(fen).unwrap();
-        assert!(has_exposed_or_undefended_piece(&board, PlayerColor::White));
+        assert!(newly_exposed_piece(&[[None; 8]; 8], &board, PlayerColor::White));
+        assert!(!newly_exposed_piece(&board, &board, PlayerColor::White));
     }
 
     #[test]

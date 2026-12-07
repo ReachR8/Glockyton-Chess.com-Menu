@@ -545,7 +545,7 @@ pub fn save_session(saved: &SavedSession) -> Result<(), String> {
     let wrapper = ProtectedSessionFile { v: 2, blob };
     let json = serde_json::to_string_pretty(&wrapper)
         .map_err(|e| format!("Serialize protected session failed: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("Failed to save session.json: {e}"))
+    crate::storage::replace(path, json.as_bytes()).map_err(|e| format!("Failed to save session.json: {e}"))
 }
 
 pub fn clear_saved_session() {

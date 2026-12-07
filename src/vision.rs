@@ -101,7 +101,7 @@ impl VisionConfig {
     /// Saves configuration as pretty-printed JSON.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn Error>> {
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        crate::storage::replace(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -514,12 +514,18 @@ fn refine_board_edges(img: &RgbaImage, r: BoardRegion) -> BoardRegion {
     let right_inner = snap_x(r.x + 7 * sq_w);
     let new_sq_w = ((right_inner - left_inner) as f32 / 6.0).round() as i32;
     let new_x = (left_inner - new_sq_w).max(0);
+    if full_w - new_x < 64 {
+        return r;
+    }
     let new_w = (new_sq_w * 8).clamp(64, full_w - new_x) as u32;
 
     let top_inner = snap_y(r.y + sq_h);
     let bot_inner = snap_y(r.y + 7 * sq_h);
     let new_sq_h = ((bot_inner - top_inner) as f32 / 6.0).round() as i32;
     let new_y = (top_inner - new_sq_h).max(0);
+    if full_h - new_y < 64 {
+        return r;
+    }
     let new_h = (new_sq_h * 8).clamp(64, full_h - new_y) as u32;
 
     BoardRegion {
@@ -1007,38 +1013,28 @@ fn shifted_normalized_diff(live: &PreparedSquare, tmpl: &PreparedSquare, best_so
 /// Validates that a reconstructed FEN has exactly 1 White King, 1 Black King,
 /// and no pawns on the 1st or 8th ranks (preventing Stockfish from crashing on mid-animation frames).
 pub fn is_valid_fen(fen: &str) -> bool {
-    let Some(placement) = fen.split_whitespace().next() else {
+    let Some(board) = crate::analyzer::parse_board(fen) else {
         return false;
     };
-    let ranks: Vec<&str> = placement.split('/').collect();
-    if ranks.len() != 8 {
-        return false;
-    }
-
-    let mut white_kings = 0u8;
-    let mut black_kings = 0u8;
-
-    for (rank_idx, rank) in ranks.iter().enumerate() {
-        let mut files = 0u8;
-        for ch in rank.chars() {
-            if let Some(d) = ch.to_digit(10) {
-                files += d as u8;
-            } else {
-                files += 1;
-                match ch {
-                    'K' => white_kings += 1,
-                    'k' => black_kings += 1,
-                    'P' | 'p' if rank_idx == 0 || rank_idx == 7 => return false,
-                    _ => {}
-                }
+    let mut kings = [None, None];
+    let mut counts = [0; 2];
+    let mut pawns = [0; 2];
+    for (r, rank) in board.iter().enumerate() {
+        for (c, &square) in rank.iter().enumerate() {
+            let Some(piece) = square else { continue };
+            let side = usize::from(piece.is_ascii_lowercase());
+            counts[side] += 1;
+            if piece.eq_ignore_ascii_case(&'P') {
+                pawns[side] += 1;
+                if matches!(r, 0 | 7) || pawns[side] > 8 { return false; }
+            }
+            if counts[side] > 16 || (piece.eq_ignore_ascii_case(&'K')
+                && kings[side].replace((r, c)).is_some()) {
+                return false;
             }
         }
-        if files != 8 {
-            return false;
-        }
     }
-
-    white_kings == 1 && black_kings == 1
+    matches!(kings, [Some((wr, wc)), Some((br, bc))] if wr.abs_diff(br) > 1 || wc.abs_diff(bc) > 1)
 }
 
 /// Tracks castling rights and en-passant target squares across consecutive board states.

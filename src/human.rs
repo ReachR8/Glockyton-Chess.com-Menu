@@ -35,7 +35,6 @@ pub struct HumanMoveSelection {
     pub best_rank: u8,
     pub cp_loss: i32,
     pub smart_delay_ms: u64,
-    pub complexity: &'static str,
     pub humanized_alt: bool,
 }
 
@@ -111,9 +110,10 @@ pub fn classify_complexity(candidates: &[CandidateLine]) -> &'static str {
     if candidates.len() <= 1 {
         return "Obvious";
     }
-    let cp1 = candidates[0].eval.map(eval_to_cp).unwrap_or(0);
-    let cp2 = candidates[1].eval.map(eval_to_cp).unwrap_or(cp1);
-    let gap = cp1 - cp2;
+    let mut scores: Vec<_> = candidates.iter().filter_map(|c| c.eval.map(eval_to_cp)).collect();
+    scores.sort_unstable_by(|a, b| b.cmp(a));
+    let [best, second, ..] = scores.as_slice() else { return "Standard" };
+    let gap = best.saturating_sub(*second);
     if gap >= 240 {
         "Obvious"
     } else if gap <= 28 && candidates.len() >= 3 {
@@ -161,9 +161,10 @@ pub fn compute_smart_delay_ms(
 pub fn select_human_move(
     candidates: &[CandidateLine],
     cfg: HumanPlayConfig,
+    fen: &str,
 ) -> Option<HumanMoveSelection> {
     let top = candidates.first()?;
-    let (smart_delay_ms, complexity) = compute_smart_delay_ms(candidates, cfg);
+    let (smart_delay_ms, _) = compute_smart_delay_ms(candidates, cfg);
 
     if !cfg.enabled && cfg.target_elo >= MIN_ELO {
         return Some(HumanMoveSelection {
@@ -171,7 +172,6 @@ pub fn select_human_move(
             best_rank: 1,
             cp_loss: 0,
             smart_delay_ms,
-            complexity,
             humanized_alt: false,
         });
     }
@@ -183,7 +183,11 @@ pub fn select_human_move(
     let temp = softmax_temp_for_elo(cfg.target_elo).max(1.0);
 
     let mut eligible: Vec<(&CandidateLine, i32, f64)> = Vec::with_capacity(candidates.len());
+    let board = crate::analyzer::parse_board(fen);
     for cand in candidates {
+        if cand.rank > 1 && (cand.eval.is_none() || top.eval.is_none()) {
+            continue;
+        }
         let cand_cp = cand.eval.map(eval_to_cp).unwrap_or(top_cp);
         let cp_loss = (top_cp - cand_cp).max(0);
 
@@ -203,7 +207,13 @@ pub fn select_human_move(
             continue;
         }
 
-        let weight = (-(cp_loss as f64) / temp).exp();
+        let mut weight = (-(cp_loss as f64) / temp).exp();
+        if cfg.enabled && cp_loss <= 25
+            && let Some(board) = board.as_ref()
+            && is_developing_move(board, cand.uci_move.as_bytes())
+        {
+            weight *= 1.5;
+        }
         eligible.push((cand, cp_loss, weight));
     }
 
@@ -213,7 +223,6 @@ pub fn select_human_move(
             best_rank: 1,
             cp_loss: 0,
             smart_delay_ms,
-            complexity,
             humanized_alt: false,
         });
     }
@@ -235,9 +244,23 @@ pub fn select_human_move(
         best_rank: chosen.rank,
         cp_loss,
         smart_delay_ms,
-        complexity,
         humanized_alt: chosen.rank > 1,
     })
+}
+
+fn is_developing_move(board: &[[Option<char>; 8]; 8], mv: &[u8]) -> bool {
+    let [from @ b'a'..=b'h', rank @ (b'1' | b'8'), to @ b'a'..=b'h', dest @ b'1'..=b'8'] = *mv else {
+        return false;
+    };
+    let piece = board[(b'8' - rank) as usize][(from - b'a') as usize];
+    let Some(piece) = piece.filter(|p| p.is_ascii_uppercase() == (rank == b'1')) else {
+        return false;
+    };
+    match (piece.to_ascii_uppercase(), from) {
+        ('N', b'b' | b'g') | ('B', b'c' | b'f') => dest != rank,
+        ('K', b'e') => dest == rank && matches!(to, b'c' | b'g'),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +318,7 @@ mod tests {
             tempo: TempoPreset::Natural,
         };
         for _ in 0..40 {
-            let sel = select_human_move(&cands, cfg).expect("selection");
+            let sel = select_human_move(&cands, cfg, "").expect("selection");
             assert_ne!(sel.chosen.uci_move, "h2h4");
             assert_ne!(sel.chosen.uci_move, "f2f3");
             assert!(sel.cp_loss <= 85);
@@ -314,7 +337,7 @@ mod tests {
         };
         let mut rank1_count = 0;
         for _ in 0..50 {
-            let sel = select_human_move(&cands, cfg).expect("selection");
+            let sel = select_human_move(&cands, cfg, "").expect("selection");
             if sel.best_rank == 1 {
                 rank1_count += 1;
             }

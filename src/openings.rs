@@ -83,11 +83,9 @@ impl OpeningPrefs {
         serde_json::from_str(&content).unwrap_or_default()
     }
 
-    pub fn save(&self) {
+    pub fn save(&self) -> std::io::Result<()> {
         let path = resolve_writable_path(DEFAULT_OPENING_PREFS_PATH);
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        crate::storage::replace(path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn id_for(&self, color: PlayerColor) -> &str {

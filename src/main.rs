@@ -7,6 +7,7 @@ mod gui;
 mod human;
 mod license;
 mod openings;
+mod storage;
 mod themes;
 mod ui_widgets;
 mod vault;

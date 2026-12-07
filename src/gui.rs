@@ -107,12 +107,23 @@ struct SnipBackdrop {
     mon_h: u32,
 }
 
+impl OverlayState {
+    fn hint_pending(&self, ctx: &egui::Context) -> bool {
+        let Some(wait) = self.thinking_until.and_then(|t| t.checked_duration_since(Instant::now())) else {
+            return false;
+        };
+        ctx.request_repaint_after(wait);
+        true
+    }
+}
+
 pub struct ChessCoachApp {
     elo: u16,
     elo_shared: Arc<AtomicU16>,
     movetime_ms: u16,
     movetime_shared: Arc<AtomicU16>,
     prefs: AppPreferences,
+    pending_prefs: Option<(Instant, AppPreferences)>,
     prefs_shared: Arc<Mutex<AppPreferences>>,
     active_tab: MainTab,
     opening_prefs: OpeningPrefs,
@@ -220,6 +231,7 @@ impl Default for ChessCoachApp {
             movetime_ms: initial_movetime,
             movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
             prefs,
+            pending_prefs: None,
             prefs_shared,
             active_tab: MainTab::Play,
             opening_prefs,
@@ -344,7 +356,7 @@ impl ChessCoachApp {
     }
 
     fn ensure_stockfish_async(&mut self, ctx: &egui::Context) {
-        if self.stockfish_downloading || engine::stockfish_exists() {
+        if self.stockfish_downloading {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -352,7 +364,7 @@ impl ChessCoachApp {
         self.stockfish_downloading = true;
         self.stockfish_rx = Some(rx);
         if let Ok(mut st) = self.overlay_state.lock() {
-            st.status = "Downloading Stockfish engine (first run)...".to_string();
+            st.status = "Preparing Stockfish...".to_string();
         }
         thread::spawn(move || {
             let res = engine::ensure_stockfish_installed().map(|_| ());
@@ -394,7 +406,15 @@ impl ChessCoachApp {
             *guard = self.prefs.clone();
         }
         if persist {
-            self.prefs.save();
+            self.pending_prefs = Some((Instant::now() + Duration::from_millis(300), self.prefs.clone()));
+        }
+    }
+
+    fn save_pending_prefs(&mut self) {
+        if let Some((_, prefs)) = self.pending_prefs.take()
+            && let Err(err) = prefs.save()
+            && let Ok(mut st) = self.overlay_state.lock() {
+            st.status = format!("Could not save preferences: {err}");
         }
     }
 
@@ -442,6 +462,10 @@ impl ChessCoachApp {
             self.lock_session(err, clear);
             return;
         }
+        if !engine::stockfish_exists() {
+            self.ensure_stockfish_async(ctx);
+            return;
+        }
 
         let config = self.config;
         let _ = config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
@@ -465,6 +489,7 @@ impl ChessCoachApp {
         let prefs_shared = Arc::clone(&self.prefs_shared);
         let opening_shared = Arc::clone(&self.opening_shared);
         let license_shared = Arc::clone(&self.license_shared);
+        self.overlay_state = Arc::new(Mutex::new(OverlayState::default()));
         let overlay_state = Arc::clone(&self.overlay_state);
         let ctx_clone = ctx.clone();
 
@@ -484,10 +509,11 @@ impl ChessCoachApp {
                 Err(err) => {
                     if let Ok(mut st) = overlay_state.lock() {
                         st.status = format!(
-                            "Missing assets/stockfish/stockfish.exe — extract the full ZIP folder ({})",
+                            "Could not start Stockfish ({})",
                             err
                         );
                     }
+                    stop_clone.store(true, Ordering::Relaxed);
                     ctx_clone.request_repaint();
                     return;
                 }
@@ -497,6 +523,7 @@ impl ChessCoachApp {
                 if let Ok(mut st) = overlay_state.lock() {
                     st.status = format!("UCI init error: {}", err);
                 }
+                stop_clone.store(true, Ordering::Relaxed);
                 ctx_clone.request_repaint();
                 return;
             }
@@ -520,13 +547,9 @@ impl ChessCoachApp {
                 let mut analyzer = MoveAnalyzer::new(player_color);
                 let mut bg_stockfish: Option<StockfishEngine> = None;
 
-                while let Ok((mut fen, mut is_book)) = rating_rx.recv() {
+                while let Ok((fen, is_book)) = rating_rx.recv() {
                     if rating_stop.load(Ordering::Relaxed) {
                         break;
-                    }
-                    while let Ok((newer_fen, newer_book)) = rating_rx.try_recv() {
-                        fen = newer_fen;
-                        is_book = newer_book;
                     }
 
                     let is_paid = rating_license
@@ -555,7 +578,14 @@ impl ChessCoachApp {
                     }
 
                     if let Some(ref mut sf) = bg_stockfish {
-                        if let Ok(Some(analysis)) = analyzer.process_fen_with_book(&fen, sf, is_book)
+                        let analysis = match analyzer.process_fen_with_book(&fen, sf, is_book) {
+                            Ok(Some(analysis)) => analysis,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                bg_stockfish = None;
+                                continue;
+                            }
+                        };
                         {
                             let dest = analysis
                                 .played_move
@@ -564,7 +594,13 @@ impl ChessCoachApp {
                                 .unwrap_or("")
                                 .to_string();
                             if let Ok(mut st) = rating_overlay.lock() {
+                                if rating_stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
                                 st.rating_summary.record(analysis.rating, analysis.accuracy);
+                                if st.current_fen.as_deref() != Some(&fen) {
+                                    continue;
+                                }
                                 st.last_rating = Some((
                                     analysis.rating,
                                     dest,
@@ -1004,6 +1040,9 @@ impl ChessCoachApp {
                         let Ok(st) = self.overlay_state.lock() else {
                             return;
                         };
+                        if st.hint_pending(ui.ctx()) {
+                            return;
+                        }
                         let rating_active = st
                             .last_rating
                             .as_ref()
@@ -1293,6 +1332,12 @@ impl eframe::App for ChessCoachApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.watching && self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.watching = false;
+            self.show_overlay = false;
+            self.overlay_excluded_from_capture = false;
+            self.stop_flag = None;
+        }
 
         if let Some(rx) = self.license_rx.take() {
             match rx.try_recv() {
@@ -1317,7 +1362,9 @@ impl eframe::App for ChessCoachApp {
                             self.last_heartbeat_at = Some(Instant::now());
                             self.heartbeat_failures = 0;
                             self.license_status.clear();
-                            self.ensure_stockfish_async(&ctx);
+                            if !outcome.is_heartbeat {
+                                self.ensure_stockfish_async(&ctx);
+                            }
                         }
                         Err(LicenseError::Rejected(msg)) => {
                             self.lock_session(msg, true);
@@ -1715,10 +1762,13 @@ impl eframe::App for ChessCoachApp {
                                             &ui_pal,
                                             26.0,
                                         ) {
+                                            let resume = self.watching;
+                                            if resume { self.stop_watching(); }
                                             self.config.player_color = color;
                                             let _ = self.config.save(resolve_writable_path(
                                                 DEFAULT_CONFIG_PATH,
                                             ));
+                                            if resume { self.start_watching(&ctx); }
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
@@ -1856,7 +1906,7 @@ impl eframe::App for ChessCoachApp {
                                 &h_sub,
                                 !is_paid_tier,
                                 &mut self.prefs.human_play,
-                                "Paid: mirrors real human move choices at your Elo",
+                                "Favors development and castling among close engine choices",
                                 &ui_pal,
                                 tile_sz,
                             );
@@ -1976,9 +2026,9 @@ impl eframe::App for ChessCoachApp {
                             |ui| {
                                 if let Ok(st) = self.overlay_state.lock() {
                                     ui.horizontal(|ui| {
-                                        let mv_str = st.best_move.as_deref().unwrap_or("-");
+                                        let mv_str = if st.hint_pending(ui.ctx()) { "…" } else { st.best_move.as_deref().unwrap_or("-") };
                                         ui.label(
-                                            egui::RichText::new(format!("Best: {}", mv_str))
+                                            egui::RichText::new(format!("Move: {}", mv_str))
                                                 .size(13.0)
                                                 .strong()
                                                 .color(ui_pal.accent_light),
@@ -1998,7 +2048,7 @@ impl eframe::App for ChessCoachApp {
                                                         .color(Color32::from_rgb(163, 190, 140)),
                                                     );
                                                 }
-                                                if let Some(eval) = st.evaluation {
+                                                if !st.hint_pending(ui.ctx()) && let Some(eval) = st.evaluation {
                                                     ui.label(
                                                         egui::RichText::new(format!("{}", eval))
                                                             .size(11.5)
@@ -2009,7 +2059,7 @@ impl eframe::App for ChessCoachApp {
                                         );
                                     });
                                     ui.label(
-                                        egui::RichText::new(&st.status)
+                                        egui::RichText::new(if st.hint_pending(ui.ctx()) { "Consider your next move…" } else { &st.status })
                                             .size(10.5)
                                             .color(ui_pal.muted),
                                     );
@@ -2258,17 +2308,17 @@ impl eframe::App for ChessCoachApp {
                                                     };
                                                     self.opening_prefs
                                                         .set_for(target_color, &spec.id);
-                                                    self.opening_prefs.save();
+                                                    let saved = self.opening_prefs.save();
                                                     self.sync_opening_runtime(true);
                                                     if let Ok(mut st) = self.overlay_state.lock() {
                                                         let side_name = match target_color {
                                                             PlayerColor::White => "White",
                                                             PlayerColor::Black => "Black",
                                                         };
-                                                        st.status = format!(
-                                                            "{} opening: {}",
-                                                            side_name, spec.name
-                                                        );
+                                                        st.status = match saved {
+                                                            Ok(()) => format!("{} opening: {}", side_name, spec.name),
+                                                            Err(err) => format!("Opening selected for this session. Save failed: {err}"),
+                                                        };
                                                     }
                                                 }
                                                 ui.add_space(5.0);
@@ -2677,12 +2727,21 @@ impl eframe::App for ChessCoachApp {
                 self.render_overlay(&ctx);
             }
         }
+        if let Some((deadline, _)) = &self.pending_prefs {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                self.save_pending_prefs();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
     }
 }
 
 impl Drop for ChessCoachApp {
     fn drop(&mut self) {
         self.stop_watching();
+        self.save_pending_prefs();
     }
 }
 
@@ -2753,13 +2812,14 @@ fn handle_settled_fen(
         return;
     };
 
-    let player_just_moved = last_valid_fen
+    let played_move = last_valid_fen
         .as_deref()
-        .is_some_and(|prev| infer_uci_move(prev, &fen, player_color).is_some());
+        .and_then(|prev| infer_uci_move(prev, &fen, player_color));
 
-    *last_valid_fen = Some(fen.clone());
+    let previous = last_valid_fen.replace(fen.clone());
     let fen = game_state.update_and_format_fen(&fen, player_color);
 
+    let mut played_book = false;
     let book_choice = opening_shared.lock().ok().and_then(|guard| {
         if !guard.allow_openings {
             return None;
@@ -2768,6 +2828,9 @@ fn handle_settled_fen(
             PlayerColor::White => guard.white_opening_id.as_str(),
             PlayerColor::Black => guard.black_opening_id.as_str(),
         };
+        if let (Some(prev), Some(played)) = (previous.as_deref(), played_move.as_deref()) {
+            played_book = openings::book_move_for_opening(&guard.openings, active_id, prev, player_color) == Some(played);
+        }
         openings::book_move_for_opening(&guard.openings, active_id, &fen, player_color).map(
             |mv| {
                 let name = openings::find_opening(&guard.openings, active_id)
@@ -2778,13 +2841,18 @@ fn handle_settled_fen(
         )
     });
 
-    let _ = rating_tx.send((fen.clone(), book_choice.is_some()));
-
     if let Ok(mut st) = overlay_state.lock() {
         st.current_fen = Some(fen.clone());
+        st.thinking_until = None;
+        st.best_move = None;
+        st.alt_moves.clear();
+        st.evaluation = None;
+        st.explanation = None;
     }
+    let _ = rating_tx.send((fen.clone(), played_book));
 
-    if player_just_moved {
+    if played_move.is_some() || (matches!(player_color, PlayerColor::Black)
+        && fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR ")) {
         if let Ok(mut st) = overlay_state.lock() {
             st.best_move = None;
             st.alt_moves.clear();
@@ -2831,7 +2899,7 @@ fn handle_settled_fen(
         .min(lease_max_movetime) as u64;
     let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
 
-    let use_multipv = prefs_snap.human_play
+    let use_multipv = prefs_snap.human_play || prefs_snap.smart_timing
         || applied_elo < MIN_ELO
         || (is_paid_tier && prefs_snap.show_multi_arrows);
 
@@ -2841,10 +2909,11 @@ fn handle_settled_fen(
         } else {
             3
         };
-        let _ = stockfish.set_limit_strength(false);
-        let mpv_res =
-            stockfish.analyze_multipv_movetime(&fen, movetime_ms, multipv, Some(stop_flag.as_ref()));
-        let _ = stockfish.set_limit_strength(true);
+        let keep_engine_elo = !prefs_snap.human_play && applied_elo >= MIN_ELO;
+        let mpv_res = stockfish.set_limit_strength(keep_engine_elo).and_then(|()|
+            stockfish.analyze_multipv_movetime(&fen, movetime_ms, multipv, Some(stop_flag.as_ref())));
+        let restored = stockfish.set_limit_strength(true);
+        let mpv_res = mpv_res.and_then(|lines| restored.map(|()| lines));
 
         if stop_flag.load(Ordering::Relaxed) {
             return;
@@ -2859,27 +2928,11 @@ fn handle_settled_fen(
                     blunder_protection: prefs_snap.blunder_protection,
                     tempo: prefs_snap.tempo,
                 };
-                if let Some(sel) = human::select_human_move(&candidates, human_cfg) {
-                    if sel.smart_delay_ms > 0 {
-                        let deadline = Instant::now() + Duration::from_millis(sel.smart_delay_ms);
-                        if let Ok(mut st) = overlay_state.lock() {
-                            st.best_move = None;
-                            st.alt_moves.clear();
-                            st.thinking_until = Some(deadline);
-                            st.status = format!(
-                                "Thinking ({} · {}ms)...",
-                                sel.complexity, sel.smart_delay_ms
-                            );
-                        }
-                        ctx.request_repaint();
-                        while Instant::now() < deadline {
-                            if stop_flag.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            thread::sleep(Duration::from_millis(25));
-                        }
+                if candidates.is_empty() {
+                    if let Ok(mut st) = overlay_state.lock() {
+                        st.status = "No legal move.".to_string();
                     }
-
+                } else if let Some(sel) = human::select_human_move(&candidates, human_cfg, &fen) {
                     let exp = explain::explain_move(
                         &fen,
                         &sel.chosen.uci_move,
@@ -2906,7 +2959,8 @@ fn handle_settled_fen(
                         };
 
                     if let Ok(mut st) = overlay_state.lock() {
-                        st.thinking_until = None;
+                        st.thinking_until = (sel.smart_delay_ms > 0)
+                            .then(|| Instant::now() + Duration::from_millis(sel.smart_delay_ms));
                         st.best_move = Some(sel.chosen.uci_move.clone());
                         st.alt_moves = alts;
                         st.evaluation = sel.chosen.eval;
@@ -3404,7 +3458,10 @@ fn draw_explain_tooltip(
     exp: &MoveExplanation,
     pal: ThemePalette,
 ) {
-    let w = 236.0_f32.min((board_rect.width() - 12.0).max(180.0));
+    let w = 280.0_f32.min(board_rect.width() - 12.0);
+    if w < 60.0 || board_rect.height() < 40.0 {
+        return;
+    }
     let mut lines: Vec<(String, Color32, f32, bool)> = Vec::new();
     let header = if exp.eval_text.is_empty() {
         exp.san.clone()
@@ -3428,7 +3485,11 @@ fn draw_explain_tooltip(
         lines.push((tag.clone(), Color32::from_rgb(251, 191, 36), 10.0, true));
     }
 
-    let h = 14.0 + (lines.len() as f32) * 16.0;
+    let rows: Vec<_> = lines.into_iter().map(|(text, color, size, _)| {
+        (painter.layout(text, FontId::proportional(size), color, w - 20.0), color)
+    }).collect();
+    let h = (16.0 + rows.iter().map(|(g, _)| g.size().y + 3.0).sum::<f32>())
+        .min(board_rect.height() - 12.0);
     let cx = anchor.x.clamp(
         board_rect.left() + w * 0.5 + 6.0,
         board_rect.right() - w * 0.5 - 6.0,
@@ -3457,15 +3518,11 @@ fn draw_explain_tooltip(
     );
 
     let mut y = card.top() + 9.0;
-    for (text, col, size, _bold) in lines {
-        painter.text(
-            Pos2::new(card.left() + 10.0, y),
-            egui::Align2::LEFT_TOP,
-            text,
-            FontId::proportional(size),
-            col,
-        );
-        y += 16.0;
+    let clipped = painter.with_clip_rect(card.intersect(painter.clip_rect()));
+    for (row, color) in rows {
+        let height = row.size().y;
+        clipped.galley(Pos2::new(card.left() + 10.0, y), row, color);
+        y += height + 3.0;
     }
 }
 

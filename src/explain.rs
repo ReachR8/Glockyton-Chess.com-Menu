@@ -74,7 +74,7 @@ fn find_king(board: &[[Option<char>; 8]; 8], side: PlayerColor) -> Option<(usize
     None
 }
 
-fn can_piece_reach_square(
+pub(crate) fn can_piece_reach_square(
     board: &[[Option<char>; 8]; 8],
     fr: usize,
     fc: usize,
@@ -232,6 +232,14 @@ pub fn uci_to_san(
                 }
                 if board[r][c] == Some(piece) && can_piece_reach_square(board, r, c, tr, tc, piece)
                 {
+                    let mut alternative = *board;
+                    alternative[r][c] = None;
+                    alternative[tr][tc] = Some(piece);
+                    if find_king(&alternative, mover).is_some_and(|(kr, kc)| {
+                        is_square_attacked(&alternative, kr, kc, opponent(mover))
+                    }) {
+                        continue;
+                    }
                     any_other = true;
                     if c == fc {
                         same_file = true;
@@ -378,7 +386,7 @@ pub fn explain_move(
         .is_some_and(|(kr, kc)| is_square_attacked(&board_after, kr, kc, mover));
 
     // Fork detection: opponent pieces attacked from (tr, tc) that are undefended or higher value (or King)
-    let mut forked_targets: Vec<&'static str> = Vec::new();
+    let mut forked_targets = Vec::new();
     for r in 0..8 {
         for c in 0..8 {
             let Some(target) = board_after[r][c] else {
@@ -394,10 +402,7 @@ pub fn explain_move(
             let is_king = target.eq_ignore_ascii_case(&'K');
             let opp_defended = is_square_attacked(&board_after, r, c, opp);
             if is_king || (!opp_defended && target_val >= 3) || target_val > moved_val {
-                let lbl = piece_label(target);
-                if !forked_targets.contains(&lbl) {
-                    forked_targets.push(lbl);
-                }
+                forked_targets.push(format!("{} on {}", piece_label(target), sq_name(r, c)));
             }
         }
     }
@@ -459,24 +464,13 @@ pub fn explain_move(
 
     if let Some(cap) = captured_piece {
         let cap_lbl = piece_label(cap);
-        let was_defended = is_square_attacked(&board_before, tr, tc, opp);
-        if !was_defended {
-            if headline.is_none() {
-                headline = Some(format!("Wins Free {}", cap_lbl));
-            }
-            push_reason(
-                &mut reasons,
-                format!("Captures undefended {}", cap_lbl),
-            );
+        headline.get_or_insert_with(|| format!("Captures {}", cap_lbl));
+        let reason = if is_square_attacked(&board_after, tr, tc, opp) {
+            format!("Takes the {}. Check for a recapture on {}.", cap_lbl, sq_name(tr, tc))
         } else {
-            if headline.is_none() {
-                headline = Some(format!("Captures {}", cap_lbl));
-            }
-            push_reason(
-                &mut reasons,
-                format!("Wins material or simplifies by taking {}", cap_lbl),
-            );
-        }
+            format!("Takes the {} on a square the opponent does not attack.", cap_lbl)
+        };
+        push_reason(&mut reasons, reason);
     }
 
     if gives_check {
@@ -510,7 +504,7 @@ pub fn explain_move(
             if (r, c) == (tr, tc) {
                 continue;
             }
-            let Some(ally) = board_before[r][c] else {
+            let Some(ally) = board_before[r][c].filter(|&p| board_after[r][c] == Some(p)) else {
                 continue;
             };
             if !is_piece_of(ally, mover) || piece_value(ally) < 3 {
@@ -547,21 +541,26 @@ pub fn explain_move(
         );
     }
 
-    if (2..=5).contains(&tr) && (2..=5).contains(&tc) {
-        push_reason(&mut reasons, "Strengthens central board control".to_string());
+    for (r, c) in [(3, 3), (3, 4), (4, 3), (4, 4)] {
+        if can_piece_reach_square(&board_after, tr, tc, r, c, placed_piece)
+            && !can_piece_reach_square(&board_before, fr, fc, r, c, moved_piece)
+        {
+            push_reason(&mut reasons, format!("Now attacks the central square {}.", sq_name(r, c)));
+            break;
+        }
     }
 
     if reasons.is_empty() {
         push_reason(
             &mut reasons,
-            "Improves piece coordination and long-term activity".to_string(),
+            format!("Trace the {}'s options from {}.", piece_label(placed_piece), sq_name(tr, tc)),
         );
     }
 
     MoveExplanation {
         uci: uci.to_string(),
         san,
-        headline: headline.unwrap_or_else(|| "Strong Positional Move".to_string()),
+        headline: headline.unwrap_or_else(|| format!("{} to {}", piece_label(moved_piece), sq_name(tr, tc))),
         reasons,
         pv_san,
         eval_text,
@@ -623,5 +622,25 @@ mod tests {
         );
         assert_eq!(exp.headline, "Saves Queen");
         assert!(exp.reasons.iter().any(|r| r.contains("danger")));
+    }
+
+    #[test]
+    fn two_rooks_are_two_fork_targets() {
+        let exp = explain_move("2r3k1/5r2/8/5N2/8/8/8/4K3 w - - 0 1",
+            "f5d6", &[], None, PlayerColor::White, None, None);
+        assert!(exp.reasons.iter().any(|r| r.contains("c8") && r.contains("f7")));
+    }
+
+    #[test]
+    fn pinned_knight_does_not_disambiguate_san() {
+        let board = parse_board("4r1k1/8/8/8/8/8/4N3/1N2K3 w - - 0 1").unwrap();
+        assert_eq!(uci_to_san(&board, "b1c3", PlayerColor::White).0, "Nc3");
+    }
+
+    #[test]
+    fn capture_can_uncover_a_rook_recapture() {
+        let exp = explain_move("6k1/8/8/r1Rp4/8/8/8/6K1 w - - 0 1",
+            "c5d5", &[], None, PlayerColor::White, None, None);
+        assert!(exp.reasons.iter().any(|r| r.contains("recapture on d5")));
     }
 }

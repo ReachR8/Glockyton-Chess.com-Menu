@@ -3,7 +3,8 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -84,7 +85,8 @@ pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("Invalid Stockfish archive: {e}"))?;
 
-    let tmp_dest = dest.with_extension("exe.tmp");
+    let mut temp = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| format!("Could not create temporary engine file: {e}"))?;
     let mut extracted = false;
     for i in 0..archive.len() {
         let mut entry = archive
@@ -95,11 +97,9 @@ pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
         }
         let name = entry.name().to_ascii_lowercase();
         if name.ends_with(".exe") {
-            let mut out = fs::File::create(&tmp_dest)
-                .map_err(|e| format!("Failed creating stockfish.exe: {e}"))?;
-            io::copy(&mut entry, &mut out)
+            io::copy(&mut entry, &mut temp)
                 .map_err(|e| format!("Failed extracting stockfish.exe: {e}"))?;
-            out.flush()
+            temp.flush()
                 .map_err(|e| format!("Failed flushing stockfish.exe: {e}"))?;
             extracted = true;
             break;
@@ -107,21 +107,16 @@ pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
     }
 
     if !extracted {
-        let _ = fs::remove_file(&tmp_dest);
         return Err("Stockfish executable not found in release archive.".to_string());
     }
 
-    let exe_sha = sha256_file_hex(&tmp_dest)
+    let exe_sha = sha256_file_hex(temp.path())
         .map_err(|e| format!("Failed verifying extracted stockfish.exe: {e}"))?;
     if exe_sha != EXPECTED_STOCKFISH_EXE_SHA256 {
-        let _ = fs::remove_file(&tmp_dest);
         return Err("Extracted Stockfish binary failed SHA-256 verification.".to_string());
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
-    }
-    fs::rename(&tmp_dest, &dest).map_err(|e| format!("Failed installing stockfish.exe: {e}"))?;
+    temp.persist(&dest).map_err(|e| format!("Failed installing stockfish.exe: {e}"))?;
     Ok(dest)
 }
 
@@ -170,8 +165,9 @@ pub struct CandidateLine {
 pub struct StockfishEngine {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    output: Receiver<io::Result<String>>,
     current_multipv: u8,
+    limited_strength: bool,
 }
 
 impl StockfishEngine {
@@ -214,11 +210,20 @@ impl StockfishEngine {
             io::Error::new(io::ErrorKind::BrokenPipe, "failed to open Stockfish stdout")
         })?;
 
+        let (sender, output) = mpsc::sync_channel(256);
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            output,
             current_multipv: 1,
+            limited_strength: false,
         })
     }
 
@@ -234,18 +239,22 @@ impl StockfishEngine {
         self.stdin.flush()
     }
 
-    /// Reads lines from Stockfish stdout until a line equals `expected` (trimmed).
-    fn wait_for(&mut self, expected: &str) -> io::Result<()> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let bytes = self.stdout.read_line(&mut line)?;
-            if bytes == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("Stockfish exited before sending '{}'", expected),
-                ));
+    fn read_output(&mut self) -> io::Result<String> {
+        match self.output.recv_timeout(Duration::from_secs(30)) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof, "Stockfish closed its output",
+            )),
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = self.child.kill();
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Stockfish was silent for 30 seconds"))
             }
+        }
+    }
+
+    fn wait_for(&mut self, expected: &str) -> io::Result<()> {
+        loop {
+            let line = self.read_output()?;
             if line.trim() == expected {
                 return Ok(());
             }
@@ -259,7 +268,7 @@ impl StockfishEngine {
 
     pub fn configure_for_bullet(&mut self) -> io::Result<()> {
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
+            .map(|n| n.get().saturating_sub(2))
             .unwrap_or(2)
             .clamp(1, 16);
         self.configure_resources(threads, 128)
@@ -281,14 +290,20 @@ impl StockfishEngine {
         self.send_command(&format!("setoption name UCI_Elo value {}", clamped))?;
         self.send_command("isready")?;
         self.wait_for("readyok")?;
+        self.limited_strength = true;
         Ok(clamped)
     }
 
     pub fn set_limit_strength(&mut self, enabled: bool) -> io::Result<()> {
+        if self.limited_strength == enabled {
+            return Ok(());
+        }
         let val = if enabled { "true" } else { "false" };
         self.send_command(&format!("setoption name UCI_LimitStrength value {}", val))?;
         self.send_command("isready")?;
-        self.wait_for("readyok")
+        self.wait_for("readyok")?;
+        self.limited_strength = enabled;
+        Ok(())
     }
 
     pub fn set_multipv(&mut self, multipv: u8) -> io::Result<()> {
@@ -347,7 +362,6 @@ impl StockfishEngine {
         self.send_command(go_cmd)?;
 
         let mut lines_by_rank: Vec<Option<CandidateLine>> = vec![None; target_pv as usize];
-        let mut line = String::new();
         let mut sent_stop = false;
 
         loop {
@@ -356,14 +370,7 @@ impl StockfishEngine {
                 sent_stop = true;
             }
 
-            line.clear();
-            let bytes = self.stdout.read_line(&mut line)?;
-            if bytes == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Stockfish exited before returning bestmove",
-                ));
-            }
+            let line = self.read_output()?;
 
             let trimmed = line.trim();
             if trimmed.starts_with("info ") {
@@ -386,8 +393,17 @@ impl StockfishEngine {
                     .to_string();
                 let mut out: Vec<CandidateLine> = lines_by_rank.into_iter().flatten().collect();
                 out.sort_by_key(|c| c.rank);
-                if out.is_empty() && best_move != "(none)" {
-                    out.push(CandidateLine {
+                if matches!(best_move.as_str(), "(none)" | "0000") {
+                    return Ok(Vec::new());
+                }
+                // An interrupted iteration can report the same move at two ranks.
+                let mut seen = std::collections::HashSet::new();
+                out.retain(|candidate| seen.insert(candidate.uci_move.clone()));
+                if self.limited_strength && let Some(idx) = out.iter().position(|line| line.uci_move == best_move) {
+                    out[..=idx].rotate_right(1);
+                }
+                if out.is_empty() || (self.limited_strength && out[0].uci_move != best_move) {
+                    out.insert(0, CandidateLine {
                         rank: 1,
                         uci_move: best_move.clone(),
                         eval: None,
@@ -459,7 +475,6 @@ impl StockfishEngine {
         let mut evaluation: Option<EvalScore> = None;
         let mut top_candidate_move: Option<String> = None;
         let mut latest_pv: Vec<String> = Vec::new();
-        let mut line = String::new();
         let mut sent_stop = false;
 
         loop {
@@ -468,22 +483,13 @@ impl StockfishEngine {
                 sent_stop = true;
             }
 
-            line.clear();
-            let bytes = self.stdout.read_line(&mut line)?;
-            if bytes == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Stockfish exited before returning bestmove",
-                ));
-            }
+            let line = self.read_output()?;
 
             let trimmed = line.trim();
             if trimmed.starts_with("info ") {
                 if let Some(cand) = parse_info_line_multipv(trimmed) {
                     if cand.rank == 1 {
-                        if cand.eval.is_some() {
-                            evaluation = cand.eval;
-                        }
+                        evaluation = cand.eval;
                         on_pv(cand.depth, &cand.uci_move, evaluation);
                         top_candidate_move = Some(cand.uci_move);
                         latest_pv = cand.pv;
@@ -507,6 +513,15 @@ impl StockfishEngine {
                     .unwrap_or("(none)")
                     .to_string();
 
+                // Limited-strength searches can choose a different move from the last PV.
+                if latest_pv.first() != Some(&best_move) {
+                    latest_pv.clear();
+                    if !matches!(best_move.as_str(), "(none)" | "0000")
+                        && top_candidate_move.as_ref() != Some(&best_move) {
+                        evaluation = None;
+                    }
+                }
+                let best_move = if best_move == "0000" { "(none)".into() } else { best_move };
                 return Ok(AnalysisResult {
                     best_move,
                     evaluation,
@@ -676,6 +691,22 @@ fn parse_info_line(line: &str) -> (Option<EvalScore>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the bundled Stockfish executable"]
+    fn bundled_engine_handles_terminal_positions_and_recovers() {
+        let mut sf = StockfishEngine::spawn().unwrap();
+        sf.init_uci().unwrap();
+        let mate = "7k/6Q1/5K2/8/8/8/8/8 b - - 0 1";
+        let result = sf.analyze_fen_depth(mate, 4).unwrap();
+        assert_eq!(result.best_move, "(none)");
+        assert_eq!(result.evaluation, Some(EvalScore::Mate(0)));
+        assert!(sf.analyze_multipv_depth(mate, 4, 3).unwrap().is_empty());
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let candidates = sf.analyze_multipv_depth(start, 6, 3).unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates.iter().all(|c| c.eval.is_some() && c.pv.first() == Some(&c.uci_move)));
+    }
 
     #[test]
     fn test_clamp_elo() {

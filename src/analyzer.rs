@@ -473,15 +473,7 @@ fn first_piece_along_ray(
     None
 }
 
-/// Returns an instant Caro-Kann Defense book move when playing as Black in recognized lines.
-#[cfg(test)]
-pub fn caro_kann_book_move(fen: &str, player_color: PlayerColor) -> Option<&'static str> {
-    crate::openings::book_move_for_opening(
-        crate::openings::DEFAULT_BLACK_OPENING_ID,
-        fen,
-        player_color,
-    )
-}
+
 
 #[cfg(test)]
 mod tests {
@@ -552,21 +544,5 @@ mod tests {
             Some(EvalScore::Centipawns(30)),
             Some(EvalScore::Centipawns(60)),
         ));
-    }
-
-    #[test]
-    fn test_caro_kann_book_move() {
-        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
-        assert_eq!(
-            caro_kann_book_move(after_e4, PlayerColor::Black),
-            Some("c7c6")
-        );
-        assert_eq!(caro_kann_book_move(after_e4, PlayerColor::White), None);
-
-        let advance = "rnbqkbnr/pp2pppp/2p5/3pP3/3P4/8/PPP2PPP/RNBQKBNR b KQkq - 0 3";
-        assert_eq!(
-            caro_kann_book_move(advance, PlayerColor::Black),
-            Some("c8f5")
-        );
     }
 }

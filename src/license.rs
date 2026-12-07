@@ -1,17 +1,102 @@
 use crate::engine::{MAX_ELO, MIN_ELO};
+use crate::openings::{RuntimeOpening, engine_best_opening};
 use crate::vision::resolve_writable_path;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
-pub const LICENSE_API_URL: &str = "https://glockyton.cc/api/v1/license/verify";
-pub const LICENSE_PUBLIC_KEY_HEX: &str =
-    "d5875523fa843230b4c77fbace29efcc0976c7532fa707cce220c01b2860dde7";
 pub const DEFAULT_LICENSE_PATH: &str = "license.json";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const PK_MASK_A: [u8; 16] = [139, 202, 164, 190, 237, 143, 183, 71, 106, 246, 235, 198, 235, 201, 59, 220];
+const PK_DATA_A: [u8; 16] = [94, 77, 241, 157, 23, 11, 133, 119, 222, 49, 148, 124, 37, 224, 212, 16];
+const PK_MASK_B: [u8; 16] = [40, 105, 39, 254, 128, 204, 186, 189, 132, 135, 116, 14, 132, 228, 124, 54];
+const PK_DATA_B: [u8; 16] = [33, 31, 224, 173, 175, 107, 189, 113, 102, 167, 180, 21, 172, 132, 161, 209];
+const PK_COMMIT: [u8; 32] = [
+    57, 247, 139, 35, 123, 114, 216, 187, 68, 22, 41, 236, 171, 6, 241, 207, 167, 255, 234, 100,
+    236, 3, 38, 95, 122, 61, 145, 125, 168, 76, 79, 198,
+];
+
+const URL_VERIFY_ENC: [u8; 42] = [
+    50, 11, 208, 185, 157, 41, 23, 114, 229, 203, 163, 146, 125, 66, 20, 234, 196, 225, 151, 122,
+    17, 2, 248, 196, 253, 129, 45, 110, 10, 226, 211, 176, 148, 108, 33, 70, 248, 214, 170, 148,
+    68, 62,
+];
+const URL_BOOK_ENC: [u8; 41] = [
+    205, 190, 155, 100, 74, 100, 172, 135, 170, 158, 120, 95, 10, 255, 223, 191, 155, 52, 92, 7,
+    166, 207, 163, 145, 50, 52, 86, 163, 222, 166, 158, 78, 44, 4, 232, 199, 246, 156, 76, 39, 6,
+];
+
+fn decode_url(enc: &[u8], key_byte: u8) -> String {
+    let mut bytes: Vec<u8> = enc
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key_byte.wrapping_add((i as u8).wrapping_mul(37)))
+        .collect();
+    let s = String::from_utf8(bytes.clone()).unwrap_or_default();
+    bytes.zeroize();
+    s
+}
+
+fn reconstruct_verifying_key() -> Result<VerifyingKey, LicenseError> {
+    let mut pk = [0u8; 32];
+    for i in 0..16 {
+        pk[i] = PK_DATA_A[i] ^ PK_MASK_A[i];
+        pk[i + 16] = PK_DATA_B[i] ^ PK_MASK_B[i];
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"glk-pk-v1:");
+    hasher.update(pk);
+    let digest = hasher.finalize();
+
+    let valid_commit = digest
+        .as_slice()
+        .iter()
+        .zip(PK_COMMIT.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0;
+    if !valid_commit {
+        pk.zeroize();
+        return Err(LicenseError::Rejected("Integrity check failed.".into()));
+    }
+
+    let key = VerifyingKey::from_bytes(&pk)
+        .map_err(|_| LicenseError::Rejected("Invalid verification key.".into()));
+    pk.zeroize();
+    key
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+pub fn is_debugger_attached() -> bool {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::Diagnostics::Debug::{
+        CheckRemoteDebuggerPresent, IsDebuggerPresent,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        if IsDebuggerPresent().as_bool() {
+            return true;
+        }
+        let mut remote = BOOL(0);
+        if CheckRemoteDebuggerPresent(GetCurrentProcess(), &mut remote).is_ok()
+            && remote.as_bool()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+pub fn is_debugger_attached() -> bool {
+    false
+}
+
+#[derive(Debug, Clone)]
 pub struct LicenseSession {
     pub tier: String,
     pub tier_label: String,
@@ -19,31 +104,57 @@ pub struct LicenseSession {
     pub max_movetime_ms: u16,
     pub allow_auto_detect: bool,
     pub expires_at: Option<i64>,
+    pub lease_expires_at: i64,
     pub server_time: i64,
-    pub verified_at_unix: i64,
+    pub session_id: String,
+    pub verified_at: Instant,
+    raw_payload: String,
+    raw_signature: String,
+    verified_nonce: String,
 }
 
 impl LicenseSession {
+    pub fn effective_now(&self) -> i64 {
+        self.server_time + self.verified_at.elapsed().as_secs() as i64
+    }
+
     pub fn is_locally_expired(&self) -> bool {
-        let Some(exp) = self.expires_at else {
-            return false;
-        };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(self.server_time);
-        now >= exp
+        let now = self.effective_now();
+        if now >= self.lease_expires_at {
+            return true;
+        }
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+
+    pub fn verify_live_lease(&self) -> Result<(), String> {
+        if is_debugger_attached() {
+            return Err("Security violation detected.".to_string());
+        }
+        let now = self.effective_now();
+        if self.expires_at.is_some_and(|exp| now >= exp) {
+            return Err("This license key has expired.".to_string());
+        }
+        if now >= self.lease_expires_at {
+            return Err("Session lease expired. Reconnecting required.".to_string());
+        }
+        let vk = reconstruct_verifying_key().map_err(|e| e.message().to_string())?;
+        let hwid = compute_hwid();
+        verify_payload_with_key(
+            &self.raw_payload,
+            &self.raw_signature,
+            &hwid,
+            &self.verified_nonce,
+            &vk,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message().to_string())
     }
 
     pub fn remaining_label(&self) -> String {
         let Some(exp) = self.expires_at else {
             return "Lifetime".to_string();
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(self.server_time);
-        let diff = exp - now;
+        let diff = exp - self.effective_now();
         if diff <= 0 {
             return "Expired".to_string();
         }
@@ -98,9 +209,19 @@ struct SignedPayload {
     max_movetime_ms: u16,
     allow_auto_detect: bool,
     expires_at: Option<i64>,
+    lease_expires_at: i64,
+    server_time: i64,
+    hwid: String,
+    session_id: String,
+    nonce: String,
+}
+
+#[derive(Deserialize)]
+struct SignedBookPayload {
     server_time: i64,
     hwid: String,
     nonce: String,
+    openings: Vec<RuntimeOpening>,
 }
 
 pub fn normalize_key(raw: &str) -> Option<String> {
@@ -150,18 +271,20 @@ pub fn clear_saved_key() {
 }
 
 #[cfg(windows)]
-fn read_machine_guid() -> Option<String> {
+fn read_hklm_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
     use std::ffi::c_void;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows::core::w;
+    use windows::core::HSTRING;
 
-    let mut buf = [0u16; 128];
+    let subkey_w = HSTRING::from(subkey);
+    let val_w = HSTRING::from(value_name);
+    let mut buf = [0u16; 256];
     let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            w!(r"SOFTWARE\Microsoft\Cryptography"),
-            w!("MachineGuid"),
+            &subkey_w,
+            &val_w,
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut c_void),
@@ -172,28 +295,80 @@ fn read_machine_guid() -> Option<String> {
         return None;
     }
     let u16_len = (bytes as usize / 2).saturating_sub(1);
-    let guid = String::from_utf16_lossy(&buf[..u16_len]).trim().to_string();
-    if guid.is_empty() { None } else { Some(guid) }
+    let s = String::from_utf16_lossy(&buf[..u16_len]).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
-#[cfg(not(windows))]
-fn read_machine_guid() -> Option<String> {
-    None
+#[cfg(windows)]
+fn read_c_drive_serial() -> Option<u32> {
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+    use windows::core::w;
+
+    let mut serial = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            w!("C:\\"),
+            None,
+            Some(&mut serial),
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    if ok && serial != 0 { Some(serial) } else { None }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_cpuid_signature() -> String {
+    let r0 = core::arch::x86_64::__cpuid(0);
+    let r1 = core::arch::x86_64::__cpuid(1);
+    format!(
+        "{:08x}{:08x}{:08x}:{:08x}",
+        r0.ebx, r0.edx, r0.ecx, r1.eax
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn read_cpuid_signature() -> String {
+    String::new()
 }
 
 pub fn compute_hwid() -> String {
     let mut parts = Vec::new();
-    if let Some(guid) = read_machine_guid() {
-        parts.push(guid);
-    }
-    if let Ok(name) = std::env::var("COMPUTERNAME") {
-        if !name.trim().is_empty() {
-            parts.push(name.trim().to_string());
+    #[cfg(windows)]
+    {
+        if let Some(g) = read_hklm_reg_sz(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid") {
+            parts.push(g);
+        }
+        if let Some(hw) = read_hklm_reg_sz(
+            r"SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001",
+            "HwProfileGuid",
+        ) {
+            parts.push(hw);
+        }
+        if let Some(board) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct") {
+            parts.push(board);
+        }
+        if let Some(vendor) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSVendor") {
+            parts.push(vendor);
+        }
+        if let Some(sys) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName") {
+            parts.push(sys);
+        }
+        if let Some(serial) = read_c_drive_serial() {
+            parts.push(format!("{:08x}", serial));
         }
     }
-    if let Ok(proc_id) = std::env::var("PROCESSOR_IDENTIFIER") {
-        if !proc_id.trim().is_empty() {
-            parts.push(proc_id.trim().to_string());
+    let cpuid = read_cpuid_signature();
+    if !cpuid.is_empty() {
+        parts.push(cpuid);
+    }
+    if parts.is_empty() {
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            if !name.trim().is_empty() {
+                parts.push(name.trim().to_string());
+            }
         }
     }
     if parts.is_empty() {
@@ -201,7 +376,7 @@ pub fn compute_hwid() -> String {
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"glockyton-hwid-v1:");
+    hasher.update(b"glockyton-hwid-v2:");
     hasher.update(parts.join("|").as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -213,21 +388,11 @@ fn generate_nonce() -> Result<String, LicenseError> {
     Ok(hex::encode(buf))
 }
 
-pub fn verify_signed_response(
+fn verify_ed25519_sig(
     payload_str: &str,
     signature_hex: &str,
-    expected_hwid: &str,
-    expected_nonce: &str,
-    public_key_hex: &str,
-) -> Result<LicenseSession, LicenseError> {
-    let pk_bytes = hex::decode(public_key_hex.trim())
-        .map_err(|_| LicenseError::Rejected("Invalid embedded public key.".into()))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| LicenseError::Rejected("Invalid public key length.".into()))?;
-    let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|_| LicenseError::Rejected("Invalid Ed25519 public key.".into()))?;
-
+    verifying_key: &VerifyingKey,
+) -> Result<(), LicenseError> {
     let sig_bytes = hex::decode(signature_hex.trim())
         .map_err(|_| LicenseError::Rejected("Invalid server signature format.".into()))?;
     let sig_arr: [u8; 64] = sig_bytes
@@ -237,7 +402,17 @@ pub fn verify_signed_response(
 
     verifying_key
         .verify_strict(payload_str.as_bytes(), &signature)
-        .map_err(|_| LicenseError::Rejected("Server signature verification failed.".into()))?;
+        .map_err(|_| LicenseError::Rejected("Server signature verification failed.".into()))
+}
+
+fn verify_payload_with_key(
+    payload_str: &str,
+    signature_hex: &str,
+    expected_hwid: &str,
+    expected_nonce: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<LicenseSession, LicenseError> {
+    verify_ed25519_sig(payload_str, signature_hex, verifying_key)?;
 
     let payload: SignedPayload = serde_json::from_str(payload_str)
         .map_err(|_| LicenseError::Rejected("Invalid signed license payload.".into()))?;
@@ -248,16 +423,14 @@ pub fn verify_signed_response(
     if payload.nonce != expected_nonce {
         return Err(LicenseError::Rejected("Nonce mismatch in license response.".into()));
     }
+    if payload.lease_expires_at <= payload.server_time {
+        return Err(LicenseError::Rejected("Server lease invalid.".into()));
+    }
     if let Some(exp) = payload.expires_at {
         if exp <= payload.server_time {
             return Err(LicenseError::Rejected("This license key has expired.".into()));
         }
     }
-
-    let verified_at_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(payload.server_time);
 
     Ok(LicenseSession {
         tier: payload.tier,
@@ -266,38 +439,57 @@ pub fn verify_signed_response(
         max_movetime_ms: payload.max_movetime_ms.clamp(15, 3000),
         allow_auto_detect: payload.allow_auto_detect,
         expires_at: payload.expires_at,
+        lease_expires_at: payload.lease_expires_at,
         server_time: payload.server_time,
-        verified_at_unix,
+        session_id: payload.session_id,
+        verified_at: Instant::now(),
+        raw_payload: payload_str.to_string(),
+        raw_signature: signature_hex.to_string(),
+        verified_nonce: expected_nonce.to_string(),
     })
 }
 
-pub fn verify_license_online(raw_key: &str) -> Result<LicenseSession, LicenseError> {
+fn build_direct_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .new_agent()
+}
+
+pub fn verify_license_online(
+    raw_key: &str,
+    session_id: Option<&str>,
+) -> Result<LicenseSession, LicenseError> {
+    if is_debugger_attached() {
+        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    }
     let digits = normalize_key(raw_key)
         .ok_or_else(|| LicenseError::Rejected("Enter a valid 16-digit key.".into()))?;
     let hwid = compute_hwid();
     let nonce = generate_nonce()?;
-
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let verifying_key = reconstruct_verifying_key()?;
+    let mut url = decode_url(&URL_VERIFY_ENC, 0x5A);
 
     let req_body = serde_json::json!({
         "key": digits,
         "hwid": hwid,
         "nonce": nonce,
+        "session_id": session_id,
         "app_version": env!("CARGO_PKG_VERSION"),
     })
     .to_string();
 
-    let mut resp = agent
-        .post(LICENSE_API_URL)
+    let agent = build_direct_agent();
+    let resp_res = agent
+        .post(&url)
         .header("User-Agent", "GlockytonExternal/1.0")
         .header("Content-Type", "application/json")
-        .send(req_body)
-        .map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
+        .send(req_body);
+    url.zeroize();
 
+    let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
     let status = resp.status().as_u16();
     let body_text = resp
         .body_mut()
@@ -323,7 +515,76 @@ pub fn verify_license_online(raw_key: &str) -> Result<LicenseSession, LicenseErr
         .signature
         .ok_or_else(|| LicenseError::Rejected("Missing server signature.".into()))?;
 
-    verify_signed_response(&payload_str, &sig_hex, &hwid, &nonce, LICENSE_PUBLIC_KEY_HEX)
+    verify_payload_with_key(&payload_str, &sig_hex, &hwid, &nonce, &verifying_key)
+}
+
+pub fn fetch_paid_openings_online(
+    raw_key: &str,
+    session_id: &str,
+) -> Result<Vec<RuntimeOpening>, LicenseError> {
+    if is_debugger_attached() {
+        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    }
+    let digits = normalize_key(raw_key)
+        .ok_or_else(|| LicenseError::Rejected("Enter a valid 16-digit key.".into()))?;
+    let hwid = compute_hwid();
+    let nonce = generate_nonce()?;
+    let verifying_key = reconstruct_verifying_key()?;
+    let mut url = decode_url(&URL_BOOK_ENC, 0xA5);
+
+    let req_body = serde_json::json!({
+        "key": digits,
+        "hwid": hwid,
+        "nonce": nonce,
+        "session_id": session_id,
+    })
+    .to_string();
+
+    let agent = build_direct_agent();
+    let resp_res = agent
+        .post(&url)
+        .header("User-Agent", "GlockytonExternal/1.0")
+        .header("Content-Type", "application/json")
+        .send(req_body);
+    url.zeroize();
+
+    let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let body_text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| LicenseError::Network(format!("Failed reading book response: {e}")))?;
+    let parsed: ServerVerifyResponse = serde_json::from_str(&body_text)
+        .map_err(|e| LicenseError::Network(format!("Invalid book response: {e}")))?;
+
+    if !parsed.ok || status >= 400 {
+        let msg = parsed
+            .error
+            .unwrap_or_else(|| format!("Opening book fetch failed (HTTP {status})."));
+        if status == 400 || status == 403 || status == 404 {
+            return Err(LicenseError::Rejected(msg));
+        }
+        return Err(LicenseError::Network(msg));
+    }
+
+    let payload_str = parsed
+        .payload
+        .ok_or_else(|| LicenseError::Rejected("Missing signed book payload.".into()))?;
+    let sig_hex = parsed
+        .signature
+        .ok_or_else(|| LicenseError::Rejected("Missing book signature.".into()))?;
+
+    verify_ed25519_sig(&payload_str, &sig_hex, &verifying_key)?;
+    let book_payload: SignedBookPayload = serde_json::from_str(&payload_str)
+        .map_err(|_| LicenseError::Rejected("Invalid signed book payload.".into()))?;
+
+    if book_payload.hwid != hwid || book_payload.nonce != nonce || book_payload.server_time <= 0 {
+        return Err(LicenseError::Rejected("Opening book verification mismatch.".into()));
+    }
+
+    let mut list = vec![engine_best_opening()];
+    list.extend(book_payload.openings);
+    Ok(list)
 }
 
 #[cfg(test)]
@@ -350,10 +611,23 @@ mod tests {
     }
 
     #[test]
+    fn test_obfuscated_key_and_urls_decode() {
+        assert!(reconstruct_verifying_key().is_ok());
+        assert_eq!(
+            decode_url(&URL_VERIFY_ENC, 0x5A),
+            "https://glockyton.cc/api/v1/license/verify"
+        );
+        assert_eq!(
+            decode_url(&URL_BOOK_ENC, 0xA5),
+            "https://glockyton.cc/api/v1/openings/book"
+        );
+    }
+
+    #[test]
     fn test_signed_payload_verification_and_tamper_rejection() {
         let seed = [7u8; 32];
         let sk = SigningKey::from_bytes(&seed);
-        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let vk = sk.verifying_key();
         let hwid = "a".repeat(64);
         let nonce = "0123456789abcdef0123456789abcdef";
         let payload = serde_json::json!({
@@ -363,30 +637,30 @@ mod tests {
             "max_movetime_ms": 1000,
             "allow_auto_detect": false,
             "expires_at": 2_000_000_000i64,
+            "lease_expires_at": 1_700_000_360i64,
             "server_time": 1_700_000_000i64,
             "hwid": hwid,
+            "session_id": "deadbeefdeadbeefdeadbeefdeadbeef",
             "nonce": nonce,
         })
         .to_string();
 
         let sig_hex = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
         let session =
-            verify_signed_response(&payload, &sig_hex, &hwid, nonce, &pk_hex).expect("valid");
+            verify_payload_with_key(&payload, &sig_hex, &hwid, nonce, &vk).expect("valid");
         assert_eq!(session.tier, "lite_1d");
         assert_eq!(session.max_elo, 1600);
         assert_eq!(session.max_movetime_ms, 1000);
         assert!(!session.allow_auto_detect);
 
-        // Tampering with payload must fail signature verification
         let tampered = payload.replace("1600", "3190");
         assert!(matches!(
-            verify_signed_response(&tampered, &sig_hex, &hwid, nonce, &pk_hex),
+            verify_payload_with_key(&tampered, &sig_hex, &hwid, nonce, &vk),
             Err(LicenseError::Rejected(_))
         ));
 
-        // Wrong nonce must fail
         assert!(matches!(
-            verify_signed_response(&payload, &sig_hex, &hwid, "deadbeefdeadbeef", &pk_hex),
+            verify_payload_with_key(&payload, &sig_hex, &hwid, "deadbeefdeadbeef", &vk),
             Err(LicenseError::Rejected(_))
         ));
     }

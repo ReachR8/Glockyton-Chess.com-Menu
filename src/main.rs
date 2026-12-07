@@ -7,19 +7,7 @@ mod license;
 mod openings;
 mod vision;
 
-use analyzer::MoveAnalyzer;
-use engine::{DEFAULT_STOCKFISH_PATH, StockfishEngine};
-use std::env;
 use std::process;
-use std::thread;
-use std::time::Duration;
-use vision::{
-    BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, TemplateSet, VisionConfig,
-    calibrate_starting_position, resolve_asset_path, resolve_writable_path,
-};
-
-const STARTING_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-const TARGET_ELO: u16 = 1500;
 
 fn main() {
     if let Err(err) = run() {
@@ -28,7 +16,26 @@ fn main() {
     }
 }
 
+#[cfg(not(debug_assertions))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    gui::run_gui().map_err(|e| format!("eframe error: {}", e).into())
+}
+
+#[cfg(debug_assertions)]
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use analyzer::MoveAnalyzer;
+    use engine::{DEFAULT_STOCKFISH_PATH, StockfishEngine};
+    use std::env;
+    use std::thread;
+    use std::time::Duration;
+    use vision::{
+        BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, TemplateSet, VisionConfig,
+        calibrate_starting_position, resolve_asset_path, resolve_writable_path,
+    };
+
+    const STARTING_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    const TARGET_ELO: u16 = 1500;
+
     let args: Vec<String> = env::args().collect();
     let command = args.get(1).map(String::as_str).unwrap_or("gui");
 
@@ -39,7 +46,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "configure" => {
             let config_path = resolve_writable_path(DEFAULT_CONFIG_PATH);
             let config = VisionConfig::configure_interactive(&config_path)?;
-            println!("Saved configuration to {}: {:?}", config_path.display(), config);
+            println!(
+                "Saved configuration to {}: {:?}",
+                config_path.display(),
+                config
+            );
         }
         "calibrate" => {
             let config_path = resolve_writable_path(DEFAULT_CONFIG_PATH);
@@ -52,21 +63,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "calibrate-image" => {
-            let img_path = args.get(2).ok_or("Usage: cargo run -- calibrate-image <path>")?;
+            let img_path = args
+                .get(2)
+                .ok_or("Usage: cargo run -- calibrate-image <path>")?;
             let templates_dir = resolve_writable_path(DEFAULT_TEMPLATES_DIR);
             let img = image::open(img_path)?.to_rgba8();
             vision::calibrate_from_image(&img, vision::PlayerColor::White, &templates_dir)?;
             let templates = TemplateSet::load(&templates_dir)?;
             let squares = vision::slice_into_squares(&img);
             let grid = templates.classify_board(&squares);
-            let fen = vision::board_to_fen(&grid, vision::PlayerColor::White, vision::PlayerColor::White);
-            println!("Saved templates from {} to {}", img_path, templates_dir.display());
+            let fen = vision::board_to_fen(
+                &grid,
+                vision::PlayerColor::White,
+                vision::PlayerColor::White,
+            );
+            println!(
+                "Saved templates from {} to {}",
+                img_path,
+                templates_dir.display()
+            );
             println!("Verified FEN: {}", fen);
         }
         "watch" => {
             let saved_key = license::load_saved_key()
                 .ok_or("No license key saved. Launch the GUI first to activate your 16-digit key.")?;
-            let session = license::verify_license_online(&saved_key)
+            let session = license::verify_license_online(&saved_key, None)
                 .map_err(|e| format!("License check failed: {}", e.message()))?;
             let config = VisionConfig::load(resolve_writable_path(DEFAULT_CONFIG_PATH))?;
             let templates = TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR))?;
@@ -105,38 +126,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 thread::sleep(Duration::from_millis(500));
             }
         }
-        "test" => run_stockfish_test()?,
+        "test" => {
+            println!(
+                "Spawning Stockfish from {}...",
+                resolve_asset_path(DEFAULT_STOCKFISH_PATH).display()
+            );
+            let mut stockfish = StockfishEngine::spawn()?;
+            stockfish.init_uci()?;
+            let elo = stockfish.set_elo(TARGET_ELO)?;
+            println!("UCI initialized. Target Elo set to {}.", elo);
+            let analysis = stockfish.analyze_fen(STARTING_FEN)?;
+            println!("Best move: {}", analysis.best_move);
+        }
         other => {
-            eprintln!("Unknown command '{}'. Usage: cargo run -- [test|configure|calibrate|watch]", other);
+            eprintln!(
+                "Unknown command '{}'. Usage: cargo run -- [test|configure|calibrate|watch]",
+                other
+            );
             process::exit(2);
         }
-    }
-
-    Ok(())
-}
-
-fn run_stockfish_test() -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "Spawning Stockfish from {}...",
-        resolve_asset_path(DEFAULT_STOCKFISH_PATH).display()
-    );
-    let mut stockfish = StockfishEngine::spawn()?;
-
-    stockfish.init_uci()?;
-    let elo = stockfish.set_elo(TARGET_ELO)?;
-    println!("UCI initialized. Target Elo set to {}.", elo);
-
-    println!("Analyzing starting position (500ms)...");
-    let analysis = stockfish.analyze_fen(STARTING_FEN)?;
-
-    println!("Best move:          {}", analysis.best_move);
-    match analysis.top_candidate_move {
-        Some(ref candidate) => println!("Top candidate move: {}", candidate),
-        None => println!("Top candidate move: N/A"),
-    }
-    match analysis.evaluation {
-        Some(eval) => println!("Evaluation:         {}", eval),
-        None => println!("Evaluation:         N/A"),
     }
 
     Ok(())

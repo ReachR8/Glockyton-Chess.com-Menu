@@ -4260,6 +4260,7 @@ dependencies = [
  "ureq",
  "windows",
  "xcap",
+ "zeroize",
 ]
 
 [[package]]

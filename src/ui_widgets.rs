@@ -546,7 +546,8 @@ pub fn segmented_pills<T: Copy + PartialEq>(
     height: f32,
 ) -> bool {
     let width = ui.available_width();
-    let (container_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (container_rect, container_resp) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     ui.painter().rect_filled(
         container_rect,
         CornerRadius::same(10),
@@ -569,7 +570,7 @@ pub fn segmented_pills<T: Copy + PartialEq>(
             Pos2::new(inner.left() + idx as f32 * slot_w, inner.top()),
             Pos2::new(inner.left() + (idx + 1) as f32 * slot_w, inner.bottom()),
         );
-        let resp = ui.interact(slot, ui.scope_id().with(("seg", idx)), Sense::click());
+        let resp = ui.interact(slot, container_resp.id.with(("seg", idx)), Sense::click());
         let is_sel = *selected == *val;
         if resp.clicked() && !is_sel {
             *selected = *val;
@@ -611,7 +612,7 @@ pub fn nav_tab_bar<T: Copy + PartialEq>(
     pal: &UiPalette,
 ) -> bool {
     let width = ui.available_width();
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
+    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::hover());
     ui.painter().rect_filled(
         bar_rect,
         CornerRadius::same(11),
@@ -634,7 +635,7 @@ pub fn nav_tab_bar<T: Copy + PartialEq>(
             Pos2::new(inner.left() + idx as f32 * slot_w, inner.top()),
             Pos2::new(inner.left() + (idx + 1) as f32 * slot_w, inner.bottom()),
         );
-        let resp = ui.interact(slot, ui.scope_id().with(("nav", idx)), Sense::click());
+        let resp = ui.interact(slot, bar_resp.id.with(("nav", idx)), Sense::click());
         let is_sel = *selected == *val;
         if resp.clicked() && !is_sel {
             *selected = *val;

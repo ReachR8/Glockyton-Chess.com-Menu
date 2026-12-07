@@ -1,0 +1,379 @@
+use crate::engine::{CandidateLine, EvalScore, MIN_ELO};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TempoPreset {
+    Bullet,
+    Blitz,
+    Rapid,
+    Natural,
+}
+
+impl TempoPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            TempoPreset::Bullet => "Bullet",
+            TempoPreset::Blitz => "Blitz",
+            TempoPreset::Rapid => "Rapid",
+            TempoPreset::Natural => "Natural",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HumanPlayConfig {
+    pub enabled: bool,
+    pub target_elo: u16,
+    pub smart_timing: bool,
+    pub blunder_protection: bool,
+    pub tempo: TempoPreset,
+}
+
+#[derive(Debug, Clone)]
+pub struct HumanMoveSelection {
+    pub chosen: CandidateLine,
+    pub best_rank: u8,
+    pub cp_loss: i32,
+    pub smart_delay_ms: u64,
+    pub complexity: &'static str,
+    pub humanized_alt: bool,
+}
+
+pub fn eval_to_cp(score: EvalScore) -> i32 {
+    match score {
+        EvalScore::Centipawns(c) => c,
+        EvalScore::Mate(m) => {
+            if m > 0 {
+                10_000 - m.min(99) * 10
+            } else {
+                -10_000 + (-m).min(99) * 10
+            }
+        }
+    }
+}
+
+fn max_cp_loss_for_elo(target_elo: u16, blunder_protection: bool) -> i32 {
+    if blunder_protection {
+        match target_elo {
+            ..=700 => 220,
+            701..=1000 => 170,
+            1001..=1300 => 120,
+            1301..=1600 => 85,
+            1601..=1900 => 60,
+            1901..=2200 => 40,
+            2201..=2500 => 25,
+            _ => 15,
+        }
+    } else {
+        match target_elo {
+            ..=700 => 450,
+            701..=1000 => 340,
+            1001..=1300 => 240,
+            1301..=1600 => 170,
+            1601..=1900 => 120,
+            1901..=2200 => 90,
+            2201..=2500 => 70,
+            _ => 40,
+        }
+    }
+}
+
+fn softmax_temp_for_elo(target_elo: u16) -> f64 {
+    let e = target_elo as f64;
+    if e <= 1000.0 {
+        let t = ((e - 500.0) / 500.0).clamp(0.0, 1.0);
+        190.0 - t * 80.0
+    } else if e <= 1500.0 {
+        let t = (e - 1000.0) / 500.0;
+        110.0 - t * 55.0
+    } else if e <= 2000.0 {
+        let t = (e - 1500.0) / 500.0;
+        55.0 - t * 30.0
+    } else if e <= 2500.0 {
+        let t = (e - 2000.0) / 500.0;
+        25.0 - t * 15.0
+    } else {
+        let t = ((e - 2500.0) / 500.0).clamp(0.0, 1.0);
+        10.0 - t * 7.0
+    }
+}
+
+fn rand_unit_f64() -> f64 {
+    let mut buf = [0u8; 8];
+    if getrandom::getrandom(&mut buf).is_err() {
+        return 0.5;
+    }
+    let val = u64::from_le_bytes(buf);
+    (val as f64) / (u64::MAX as f64)
+}
+
+pub fn classify_complexity(candidates: &[CandidateLine]) -> &'static str {
+    if candidates.len() <= 1 {
+        return "Obvious";
+    }
+    let cp1 = candidates[0].eval.map(eval_to_cp).unwrap_or(0);
+    let cp2 = candidates[1].eval.map(eval_to_cp).unwrap_or(cp1);
+    let gap = cp1 - cp2;
+    if gap >= 240 {
+        "Obvious"
+    } else if gap <= 28 && candidates.len() >= 3 {
+        "Critical"
+    } else {
+        "Standard"
+    }
+}
+
+pub fn compute_smart_delay_ms(
+    candidates: &[CandidateLine],
+    cfg: HumanPlayConfig,
+) -> (u64, &'static str) {
+    let complexity = classify_complexity(candidates);
+    if !cfg.smart_timing {
+        return (0, complexity);
+    }
+
+    let base_ms: f64 = match cfg.tempo {
+        TempoPreset::Bullet => 260.0,
+        TempoPreset::Blitz => 950.0,
+        TempoPreset::Rapid => 2100.0,
+        TempoPreset::Natural => {
+            let t = ((cfg.target_elo.saturating_sub(500)) as f64 / 2500.0).clamp(0.0, 1.0);
+            550.0 + t * 800.0
+        }
+    };
+
+    let factor = match complexity {
+        "Obvious" => 0.35,
+        "Critical" => 1.55,
+        _ => 1.0,
+    };
+
+    // Triangular jitter in [0.72, 1.28] centered at 1.0
+    let jitter = 0.72 + ((rand_unit_f64() + rand_unit_f64()) * 0.5) * 0.56;
+    let raw = (base_ms * factor * jitter).round() as u64;
+    let clamped = match cfg.tempo {
+        TempoPreset::Bullet => raw.clamp(80, 650),
+        _ => raw.clamp(80, 4500),
+    };
+    (clamped, complexity)
+}
+
+pub fn select_human_move(
+    candidates: &[CandidateLine],
+    cfg: HumanPlayConfig,
+) -> Option<HumanMoveSelection> {
+    let top = candidates.first()?;
+    let (smart_delay_ms, complexity) = compute_smart_delay_ms(candidates, cfg);
+
+    if !cfg.enabled && cfg.target_elo >= MIN_ELO {
+        return Some(HumanMoveSelection {
+            chosen: top.clone(),
+            best_rank: 1,
+            cp_loss: 0,
+            smart_delay_ms,
+            complexity,
+            humanized_alt: false,
+        });
+    }
+
+    let top_cp = top.eval.map(eval_to_cp).unwrap_or(0);
+    let top_not_mated = !matches!(top.eval, Some(EvalScore::Mate(m)) if m < 0);
+    let top_forced_mate = matches!(top.eval, Some(EvalScore::Mate(m)) if m > 0 && m <= 3);
+    let max_loss = max_cp_loss_for_elo(cfg.target_elo, cfg.blunder_protection);
+    let temp = softmax_temp_for_elo(cfg.target_elo).max(1.0);
+
+    let mut eligible: Vec<(&CandidateLine, i32, f64)> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let cand_cp = cand.eval.map(eval_to_cp).unwrap_or(top_cp);
+        let cp_loss = (top_cp - cand_cp).max(0);
+
+        if cand.rank > 1 && cfg.blunder_protection {
+            if top_not_mated && matches!(cand.eval, Some(EvalScore::Mate(m)) if m < 0) {
+                continue;
+            }
+            if top_forced_mate
+                && cfg.target_elo >= 1200
+                && !matches!(cand.eval, Some(EvalScore::Mate(m)) if m > 0)
+            {
+                continue;
+            }
+        }
+
+        if cand.rank > 1 && cp_loss > max_loss {
+            continue;
+        }
+
+        let weight = (-(cp_loss as f64) / temp).exp();
+        eligible.push((cand, cp_loss, weight));
+    }
+
+    if eligible.is_empty() {
+        return Some(HumanMoveSelection {
+            chosen: top.clone(),
+            best_rank: 1,
+            cp_loss: 0,
+            smart_delay_ms,
+            complexity,
+            humanized_alt: false,
+        });
+    }
+
+    let total_w: f64 = eligible.iter().map(|(_, _, w)| *w).sum();
+    let mut pick = rand_unit_f64() * total_w;
+    let mut chosen_pair = eligible[0];
+    for item in &eligible {
+        if pick <= item.2 {
+            chosen_pair = *item;
+            break;
+        }
+        pick -= item.2;
+    }
+
+    let (chosen, cp_loss, _) = chosen_pair;
+    Some(HumanMoveSelection {
+        chosen: chosen.clone(),
+        best_rank: chosen.rank,
+        cp_loss,
+        smart_delay_ms,
+        complexity,
+        humanized_alt: chosen.rank > 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_candidates() -> Vec<CandidateLine> {
+        vec![
+            CandidateLine {
+                rank: 1,
+                uci_move: "e2e4".to_string(),
+                eval: Some(EvalScore::Centipawns(40)),
+                pv: vec!["e2e4".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 2,
+                uci_move: "d2d4".to_string(),
+                eval: Some(EvalScore::Centipawns(25)),
+                pv: vec!["d2d4".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 3,
+                uci_move: "g1f3".to_string(),
+                eval: Some(EvalScore::Centipawns(15)),
+                pv: vec!["g1f3".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 4,
+                uci_move: "h2h4".to_string(),
+                eval: Some(EvalScore::Centipawns(-350)),
+                pv: vec!["h2h4".to_string()],
+                depth: 12,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_blunder_protection_filters_large_cp_loss_and_mate_blunder() {
+        let mut cands = sample_candidates();
+        cands.push(CandidateLine {
+            rank: 5,
+            uci_move: "f2f3".to_string(),
+            eval: Some(EvalScore::Mate(-2)),
+            pv: vec!["f2f3".to_string()],
+            depth: 12,
+        });
+        let cfg = HumanPlayConfig {
+            enabled: true,
+            target_elo: 1400,
+            smart_timing: false,
+            blunder_protection: true,
+            tempo: TempoPreset::Natural,
+        };
+        for _ in 0..40 {
+            let sel = select_human_move(&cands, cfg).expect("selection");
+            assert_ne!(sel.chosen.uci_move, "h2h4");
+            assert_ne!(sel.chosen.uci_move, "f2f3");
+            assert!(sel.cp_loss <= 85);
+        }
+    }
+
+    #[test]
+    fn test_high_elo_strongly_prefers_top_move() {
+        let cands = sample_candidates();
+        let cfg = HumanPlayConfig {
+            enabled: true,
+            target_elo: 2900,
+            smart_timing: false,
+            blunder_protection: true,
+            tempo: TempoPreset::Natural,
+        };
+        let mut rank1_count = 0;
+        for _ in 0..50 {
+            let sel = select_human_move(&cands, cfg).expect("selection");
+            if sel.best_rank == 1 {
+                rank1_count += 1;
+            }
+        }
+        assert!(rank1_count >= 40, "expected >=40 rank1 picks, got {rank1_count}");
+    }
+
+    #[test]
+    fn test_smart_timing_scales_with_complexity() {
+        let obvious = vec![
+            CandidateLine {
+                rank: 1,
+                uci_move: "e2e4".to_string(),
+                eval: Some(EvalScore::Centipawns(400)),
+                pv: vec!["e2e4".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 2,
+                uci_move: "a2a3".to_string(),
+                eval: Some(EvalScore::Centipawns(20)),
+                pv: vec!["a2a3".to_string()],
+                depth: 12,
+            },
+        ];
+        let critical = vec![
+            CandidateLine {
+                rank: 1,
+                uci_move: "e2e4".to_string(),
+                eval: Some(EvalScore::Centipawns(30)),
+                pv: vec!["e2e4".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 2,
+                uci_move: "d2d4".to_string(),
+                eval: Some(EvalScore::Centipawns(22)),
+                pv: vec!["d2d4".to_string()],
+                depth: 12,
+            },
+            CandidateLine {
+                rank: 3,
+                uci_move: "c2c4".to_string(),
+                eval: Some(EvalScore::Centipawns(18)),
+                pv: vec!["c2c4".to_string()],
+                depth: 12,
+            },
+        ];
+        let cfg = HumanPlayConfig {
+            enabled: true,
+            target_elo: 1500,
+            smart_timing: true,
+            blunder_protection: true,
+            tempo: TempoPreset::Blitz,
+        };
+        let (d_obv, c_obv) = compute_smart_delay_ms(&obvious, cfg);
+        let (d_crit, c_crit) = compute_smart_delay_ms(&critical, cfg);
+        assert_eq!(c_obv, "Obvious");
+        assert_eq!(c_crit, "Critical");
+        assert!(d_crit > d_obv, "critical {d_crit}ms should exceed obvious {d_obv}ms");
+    }
+}

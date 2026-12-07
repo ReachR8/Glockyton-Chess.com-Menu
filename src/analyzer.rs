@@ -2,13 +2,107 @@ use crate::engine::{EvalScore, StockfishEngine};
 use crate::vision::PlayerColor;
 use std::io;
 
-pub const FULL_STRENGTH_DEPTH: u8 = 16;
+pub const FULL_STRENGTH_DEPTH: u8 = 14;
 const BEST_MOVE_CP_TOLERANCE: i32 = 25;
 const MIN_WINNING_OR_EQUAL_CP: i32 = 50; // +0.50 pawns
 const TRIVIAL_ADVANTAGE_CP: i32 = 500; // +5.00 pawns
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoveRating {
+    Brilliant,
+    Great,
+    Best,
+    Excellent,
+    Good,
+    Book,
+    Inaccuracy,
+    Mistake,
+    Blunder,
+}
+
+impl MoveRating {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            MoveRating::Brilliant => "!!",
+            MoveRating::Great => "!",
+            MoveRating::Best => "*",
+            MoveRating::Excellent => "+",
+            MoveRating::Good => "o",
+            MoveRating::Book => "B",
+            MoveRating::Inaccuracy => "?!",
+            MoveRating::Mistake => "?",
+            MoveRating::Blunder => "??",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MoveRating::Brilliant => "Brilliant",
+            MoveRating::Great => "Great",
+            MoveRating::Best => "Best",
+            MoveRating::Excellent => "Excellent",
+            MoveRating::Good => "Good",
+            MoveRating::Book => "Book",
+            MoveRating::Inaccuracy => "Inaccuracy",
+            MoveRating::Mistake => "Mistake",
+            MoveRating::Blunder => "Blunder",
+        }
+    }
+
+    pub fn color_rgb(self) -> (u8, u8, u8) {
+        match self {
+            MoveRating::Brilliant => (27, 172, 166),
+            MoveRating::Great => (92, 139, 176),
+            MoveRating::Best => (150, 188, 75),
+            MoveRating::Excellent => (150, 188, 75),
+            MoveRating::Good => (150, 175, 139),
+            MoveRating::Book => (168, 136, 101),
+            MoveRating::Inaccuracy => (240, 193, 92),
+            MoveRating::Mistake => (230, 145, 44),
+            MoveRating::Blunder => (202, 52, 49),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RatingSummary {
+    pub move_count: u32,
+    pub accuracy_sum: f64,
+    pub brilliant: u32,
+    pub great: u32,
+    pub best: u32,
+    pub inaccuracy: u32,
+    pub mistake: u32,
+    pub blunder: u32,
+}
+
+impl RatingSummary {
+    pub fn record(&mut self, rating: MoveRating, accuracy: f64) {
+        self.move_count += 1;
+        self.accuracy_sum += accuracy;
+        match rating {
+            MoveRating::Brilliant => self.brilliant += 1,
+            MoveRating::Great => self.great += 1,
+            MoveRating::Best | MoveRating::Excellent | MoveRating::Good | MoveRating::Book => {
+                self.best += 1
+            }
+            MoveRating::Inaccuracy => self.inaccuracy += 1,
+            MoveRating::Mistake => self.mistake += 1,
+            MoveRating::Blunder => self.blunder += 1,
+        }
+    }
+
+    pub fn mean_accuracy(&self) -> f64 {
+        if self.move_count == 0 {
+            100.0
+        } else {
+            (self.accuracy_sum / self.move_count as f64).clamp(0.0, 100.0)
+        }
+    }
+}
+
 /// Result of analyzing a single player move between two consecutive FEN states.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MoveAnalysis {
     /// Inferred UCI move played (e.g., `"e2e4"`), if uniquely identifiable.
     pub played_move: Option<String>,
@@ -24,6 +118,12 @@ pub struct MoveAnalysis {
     pub eval_after: Option<EvalScore>,
     /// True if all three Brilliant (`!!`) conditions are satisfied.
     pub is_brilliant: bool,
+    /// Overall move rating from Brilliant to Blunder.
+    pub rating: MoveRating,
+    /// Centipawn loss relative to best move (>= 0).
+    pub cp_loss: i32,
+    /// Per-move accuracy percentage in `[0.0, 100.0]`.
+    pub accuracy: f64,
 }
 
 /// Tracks consecutive FEN states detected from the screen and evaluates player moves.
@@ -52,6 +152,15 @@ impl MoveAnalyzer {
         current_fen: &str,
         engine: &mut StockfishEngine,
     ) -> io::Result<Option<MoveAnalysis>> {
+        self.process_fen_with_book(current_fen, engine, false)
+    }
+
+    pub fn process_fen_with_book(
+        &mut self,
+        current_fen: &str,
+        engine: &mut StockfishEngine,
+        is_book: bool,
+    ) -> io::Result<Option<MoveAnalysis>> {
         let Some(prev_fen) = self.previous_fen.clone() else {
             self.previous_fen = Some(current_fen.to_string());
             return Ok(None);
@@ -79,16 +188,21 @@ impl MoveAnalyzer {
         let before_fen = with_active_color(&prev_fen, self.player_color);
         let after_fen = with_active_color(current_fen, opponent(self.player_color));
 
-        // Temporarily switch Stockfish to full strength at depth 16, then restore LimitStrength.
+        // Temporarily switch Stockfish to full strength at depth 14 with MultiPV=2, then restore.
         engine.set_limit_strength(false)?;
-        let before_res = engine.analyze_fen_depth(&before_fen, FULL_STRENGTH_DEPTH);
+        let before_res = engine.analyze_multipv_depth(&before_fen, FULL_STRENGTH_DEPTH, 2);
         let after_res = before_res
             .as_ref()
             .ok()
             .map(|_| engine.analyze_fen_depth(&after_fen, FULL_STRENGTH_DEPTH));
+        let _ = engine.set_multipv(1);
         let restore_res = engine.set_limit_strength(true);
 
-        let before_analysis = before_res?;
+        let before_lines = before_res?;
+        let top_before = before_lines.first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "failed to analyze pre-move position")
+        })?;
+        let second_eval = before_lines.get(1).and_then(|c| c.eval);
         let after_analysis = after_res.transpose()?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::Other, "failed to analyze post-move position")
         })?;
@@ -97,30 +211,140 @@ impl MoveAnalyzer {
         // UCI scores are from the side-to-move's perspective:
         // - before_fen has player to move -> keep sign
         // - after_fen has opponent to move -> negate sign
-        let eval_before = before_analysis.evaluation;
+        let eval_before = top_before.eval;
         let eval_after = after_analysis.evaluation.map(negate_eval);
 
-        let is_brilliant = evaluate_brilliant(
+        let (rating, cp_loss, accuracy) = classify_move(
             played_move.as_deref(),
-            &before_analysis.best_move,
+            &top_before.uci_move,
+            second_eval,
             material_delta,
             piece_exposed_to_capture,
             eval_before,
             eval_after,
+            is_book,
         );
+        let is_brilliant = rating == MoveRating::Brilliant;
 
         self.previous_fen = Some(current_fen.to_string());
 
         Ok(Some(MoveAnalysis {
             played_move,
-            best_move: before_analysis.best_move,
+            best_move: top_before.uci_move.clone(),
             material_delta,
             piece_exposed_to_capture,
             eval_before,
             eval_after,
             is_brilliant,
+            rating,
+            cp_loss,
+            accuracy,
         }))
     }
+}
+
+pub fn win_percent(score: EvalScore) -> f64 {
+    let cp = match score {
+        EvalScore::Centipawns(c) => c as f64,
+        EvalScore::Mate(m) => {
+            if m > 0 {
+                return 100.0;
+            } else {
+                return 0.0;
+            }
+        }
+    };
+    50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0)
+}
+
+pub fn move_accuracy_pct(before: EvalScore, after: EvalScore) -> f64 {
+    let wp_before = win_percent(before);
+    let wp_after = win_percent(after);
+    let loss = (wp_before - wp_after).max(0.0);
+    let raw = 103.1668 * (-0.04354 * loss).exp() - 3.1669;
+    raw.clamp(0.0, 100.0)
+}
+
+fn eval_to_cp_i32(score: EvalScore) -> i32 {
+    match score {
+        EvalScore::Centipawns(c) => c,
+        EvalScore::Mate(m) => {
+            if m > 0 {
+                10_000 - m.min(99) * 10
+            } else {
+                -10_000 + (-m).min(99) * 10
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_move(
+    played_move: Option<&str>,
+    best_move: &str,
+    second_eval: Option<EvalScore>,
+    material_delta: i32,
+    piece_exposed: bool,
+    eval_before: Option<EvalScore>,
+    eval_after: Option<EvalScore>,
+    is_book: bool,
+) -> (MoveRating, i32, f64) {
+    if is_book {
+        return (MoveRating::Book, 0, 100.0);
+    }
+
+    let cp_loss = match (eval_before, eval_after) {
+        (Some(b), Some(a)) => (eval_to_cp_i32(b) - eval_to_cp_i32(a)).max(0),
+        _ => 0,
+    };
+    let accuracy = match (eval_before, eval_after) {
+        (Some(b), Some(a)) => move_accuracy_pct(b, a),
+        _ => {
+            if played_move == Some(best_move) {
+                100.0
+            } else {
+                85.0
+            }
+        }
+    };
+
+    if evaluate_brilliant(
+        played_move,
+        best_move,
+        material_delta,
+        piece_exposed,
+        eval_before,
+        eval_after,
+    ) {
+        return (MoveRating::Brilliant, cp_loss, accuracy.max(96.0));
+    }
+
+    if played_move == Some(best_move) {
+        if let (Some(b), Some(s)) = (eval_before, second_eval) {
+            let b_cp = eval_to_cp_i32(b);
+            let s_cp = eval_to_cp_i32(s);
+            if b_cp - s_cp >= 140 && b_cp < 600 {
+                return (MoveRating::Great, cp_loss, accuracy.max(97.0));
+            }
+        }
+        return (MoveRating::Best, cp_loss, accuracy.max(95.0));
+    }
+
+    let rating = if cp_loss <= 10 {
+        MoveRating::Best
+    } else if cp_loss <= 30 {
+        MoveRating::Excellent
+    } else if cp_loss <= 65 {
+        MoveRating::Good
+    } else if cp_loss <= 130 {
+        MoveRating::Inaccuracy
+    } else if cp_loss <= 250 {
+        MoveRating::Mistake
+    } else {
+        MoveRating::Blunder
+    };
+
+    (rating, cp_loss, accuracy)
 }
 
 /// Checks whether a move meets the criteria for a brilliant move (`!!`).
@@ -353,6 +577,24 @@ pub fn has_exposed_or_undefended_piece(board: &[[Option<char>; 8]; 8], side: Pla
     false
 }
 
+pub fn is_square_attacked(
+    board: &[[Option<char>; 8]; 8],
+    target_r: usize,
+    target_c: usize,
+    attacker_side: PlayerColor,
+) -> bool {
+    lowest_attacker_value(board, target_r, target_c, attacker_side).is_some()
+}
+
+pub fn lowest_attacker_value_pub(
+    board: &[[Option<char>; 8]; 8],
+    target_r: usize,
+    target_c: usize,
+    attacker_side: PlayerColor,
+) -> Option<i32> {
+    lowest_attacker_value(board, target_r, target_c, attacker_side)
+}
+
 /// Returns the lowest piece value among all pieces of `attacker_side` attacking `(target_r, target_c)`.
 fn lowest_attacker_value(
     board: &[[Option<char>; 8]; 8],
@@ -544,5 +786,124 @@ mod tests {
             Some(EvalScore::Centipawns(30)),
             Some(EvalScore::Centipawns(60)),
         ));
+    }
+
+    #[test]
+    fn test_classify_all_move_ratings() {
+        assert_eq!(
+            classify_move(Some("e2e4"), "d2d4", None, 0, false, None, None, true).0,
+            MoveRating::Book
+        );
+        assert_eq!(
+            classify_move(
+                Some("d5f7"),
+                "d5f7",
+                Some(EvalScore::Centipawns(100)),
+                -3,
+                true,
+                Some(EvalScore::Centipawns(180)),
+                Some(EvalScore::Centipawns(210)),
+                false,
+            )
+            .0,
+            MoveRating::Brilliant
+        );
+        assert_eq!(
+            classify_move(
+                Some("e4d5"),
+                "e4d5",
+                Some(EvalScore::Centipawns(-90)),
+                0,
+                false,
+                Some(EvalScore::Centipawns(120)),
+                Some(EvalScore::Centipawns(120)),
+                false,
+            )
+            .0,
+            MoveRating::Great
+        );
+        assert_eq!(
+            classify_move(
+                Some("g1f3"),
+                "g1f3",
+                Some(EvalScore::Centipawns(30)),
+                0,
+                false,
+                Some(EvalScore::Centipawns(45)),
+                Some(EvalScore::Centipawns(45)),
+                false,
+            )
+            .0,
+            MoveRating::Best
+        );
+        assert_eq!(
+            classify_move(
+                Some("a2a3"),
+                "g1f3",
+                None,
+                0,
+                false,
+                Some(EvalScore::Centipawns(50)),
+                Some(EvalScore::Centipawns(28)),
+                false,
+            )
+            .0,
+            MoveRating::Excellent
+        );
+        assert_eq!(
+            classify_move(
+                Some("a2a3"),
+                "g1f3",
+                None,
+                0,
+                false,
+                Some(EvalScore::Centipawns(50)),
+                Some(EvalScore::Centipawns(0)),
+                false,
+            )
+            .0,
+            MoveRating::Good
+        );
+        assert_eq!(
+            classify_move(
+                Some("a2a3"),
+                "g1f3",
+                None,
+                0,
+                false,
+                Some(EvalScore::Centipawns(50)),
+                Some(EvalScore::Centipawns(-40)),
+                false,
+            )
+            .0,
+            MoveRating::Inaccuracy
+        );
+        assert_eq!(
+            classify_move(
+                Some("a2a3"),
+                "g1f3",
+                None,
+                0,
+                false,
+                Some(EvalScore::Centipawns(50)),
+                Some(EvalScore::Centipawns(-120)),
+                false,
+            )
+            .0,
+            MoveRating::Mistake
+        );
+        let (blunder, loss, acc) = classify_move(
+            Some("d1h5"),
+            "g1f3",
+            None,
+            0,
+            false,
+            Some(EvalScore::Centipawns(60)),
+            Some(EvalScore::Centipawns(-350)),
+            false,
+        );
+        assert_eq!(blunder, MoveRating::Blunder);
+        assert_eq!(loss, 410);
+        assert!(acc < 50.0);
     }
 }

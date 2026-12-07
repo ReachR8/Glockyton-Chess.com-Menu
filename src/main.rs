@@ -2,9 +2,12 @@
 
 mod analyzer;
 mod engine;
+mod explain;
 mod gui;
+mod human;
 mod license;
 mod openings;
+mod themes;
 mod vault;
 mod vision;
 

@@ -17,6 +17,7 @@ const EXPECTED_STOCKFISH_EXE_SHA256: &str =
     "45bc8e4969147db9c2eb533810637994619bff0eacc81ccfd9854394901bcbd0";
 pub const MIN_ELO: u16 = 1320;
 pub const MAX_ELO: u16 = 3190;
+pub const MIN_USER_ELO: u16 = 500;
 
 fn sha256_file_hex(path: &Path) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
@@ -151,6 +152,18 @@ pub struct AnalysisResult {
     pub evaluation: Option<EvalScore>,
     /// First move of the principal variation (`pv`) from the latest `info` line.
     pub top_candidate_move: Option<String>,
+    /// Up to 6 plies of the latest principal variation (`pv`).
+    pub pv: Vec<String>,
+}
+
+/// A ranked candidate line from Stockfish MultiPV analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateLine {
+    pub rank: u8,
+    pub uci_move: String,
+    pub eval: Option<EvalScore>,
+    pub pv: Vec<String>,
+    pub depth: u8,
 }
 
 /// Wrapper around a local Stockfish UCI child process.
@@ -158,6 +171,7 @@ pub struct StockfishEngine {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    current_multipv: u8,
 }
 
 impl StockfishEngine {
@@ -204,6 +218,7 @@ impl StockfishEngine {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            current_multipv: 1,
         })
     }
 
@@ -276,6 +291,115 @@ impl StockfishEngine {
         self.wait_for("readyok")
     }
 
+    pub fn set_multipv(&mut self, multipv: u8) -> io::Result<()> {
+        let clamped = multipv.clamp(1, 6);
+        if self.current_multipv == clamped {
+            return Ok(());
+        }
+        self.send_command(&format!("setoption name MultiPV value {}", clamped))?;
+        self.send_command("isready")?;
+        self.wait_for("readyok")?;
+        self.current_multipv = clamped;
+        Ok(())
+    }
+
+    pub fn analyze_multipv_movetime(
+        &mut self,
+        fen: &str,
+        movetime_ms: u64,
+        multipv: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<Vec<CandidateLine>> {
+        self.analyze_multipv_with_go(
+            fen,
+            &format!("go movetime {}", movetime_ms.max(10)),
+            multipv,
+            stop_flag,
+        )
+    }
+
+    pub fn analyze_multipv_depth(
+        &mut self,
+        fen: &str,
+        depth: u8,
+        multipv: u8,
+    ) -> io::Result<Vec<CandidateLine>> {
+        self.analyze_multipv_with_go(fen, &format!("go depth {}", depth), multipv, None)
+    }
+
+    fn analyze_multipv_with_go(
+        &mut self,
+        fen: &str,
+        go_cmd: &str,
+        multipv: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<Vec<CandidateLine>> {
+        if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid FEN string",
+            ));
+        }
+
+        let target_pv = multipv.clamp(1, 6);
+        self.set_multipv(target_pv)?;
+        self.send_command(&format!("position fen {}", fen))?;
+        self.send_command(go_cmd)?;
+
+        let mut lines_by_rank: Vec<Option<CandidateLine>> = vec![None; target_pv as usize];
+        let mut line = String::new();
+        let mut sent_stop = false;
+
+        loop {
+            if !sent_stop && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                let _ = self.send_command("stop");
+                sent_stop = true;
+            }
+
+            line.clear();
+            let bytes = self.stdout.read_line(&mut line)?;
+            if bytes == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Stockfish exited before returning bestmove",
+                ));
+            }
+
+            let trimmed = line.trim();
+            if trimmed.starts_with("info ") {
+                if let Some(cand) = parse_info_line_multipv(trimmed) {
+                    if cand.rank >= 1 && cand.rank <= target_pv {
+                        let idx = (cand.rank - 1) as usize;
+                        let replace = lines_by_rank[idx]
+                            .as_ref()
+                            .is_none_or(|prev| cand.depth >= prev.depth);
+                        if replace {
+                            lines_by_rank[idx] = Some(cand);
+                        }
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("bestmove ") {
+                let best_move = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("(none)")
+                    .to_string();
+                let mut out: Vec<CandidateLine> = lines_by_rank.into_iter().flatten().collect();
+                out.sort_by_key(|c| c.rank);
+                if out.is_empty() && best_move != "(none)" {
+                    out.push(CandidateLine {
+                        rank: 1,
+                        uci_move: best_move.clone(),
+                        eval: None,
+                        pv: vec![best_move],
+                        depth: 1,
+                    });
+                }
+                return Ok(out);
+            }
+        }
+    }
+
     pub fn analyze_fen(&mut self, fen: &str) -> io::Result<AnalysisResult> {
         self.analyze_with_go(fen, "go movetime 500", None, |_, _, _| {})
     }
@@ -328,11 +452,13 @@ impl StockfishEngine {
                 "invalid FEN string",
             ));
         }
+        self.set_multipv(1)?;
         self.send_command(&format!("position fen {}", fen))?;
         self.send_command(go_cmd)?;
 
         let mut evaluation: Option<EvalScore> = None;
         let mut top_candidate_move: Option<String> = None;
+        let mut latest_pv: Vec<String> = Vec::new();
         let mut line = String::new();
         let mut sent_stop = false;
 
@@ -353,15 +479,26 @@ impl StockfishEngine {
 
             let trimmed = line.trim();
             if trimmed.starts_with("info ") {
-                let (depth, score, pv_move) = parse_info_line_full(trimmed);
-                if score.is_some() {
-                    evaluation = score;
-                }
-                if let Some(ref pv) = pv_move {
-                    if let Some(d) = depth {
-                        on_pv(d, pv, evaluation);
+                if let Some(cand) = parse_info_line_multipv(trimmed) {
+                    if cand.rank == 1 {
+                        if cand.eval.is_some() {
+                            evaluation = cand.eval;
+                        }
+                        on_pv(cand.depth, &cand.uci_move, evaluation);
+                        top_candidate_move = Some(cand.uci_move);
+                        latest_pv = cand.pv;
                     }
-                    top_candidate_move = pv_move;
+                } else {
+                    let (depth, score, pv_move) = parse_info_line_full(trimmed);
+                    if score.is_some() {
+                        evaluation = score;
+                    }
+                    if let Some(ref pv) = pv_move {
+                        if let Some(d) = depth {
+                            on_pv(d, pv, evaluation);
+                        }
+                        top_candidate_move = pv_move;
+                    }
                 }
             } else if let Some(rest) = trimmed.strip_prefix("bestmove ") {
                 let best_move = rest
@@ -374,6 +511,7 @@ impl StockfishEngine {
                     best_move,
                     evaluation,
                     top_candidate_move,
+                    pv: latest_pv,
                 });
             }
         }
@@ -398,6 +536,74 @@ impl Drop for StockfishEngine {
 /// Clamps an Elo rating to Stockfish's supported range `[1320, 3190]`.
 pub fn clamp_elo(rating: u16) -> u16 {
     rating.clamp(MIN_ELO, MAX_ELO)
+}
+
+/// Parses a UCI `info` line into a `CandidateLine` with MultiPV rank and up to 6 PV moves.
+/// Returns `None` on bound-only lines (`upperbound`/`lowerbound`) or lines missing `pv`.
+fn parse_info_line_multipv(line: &str) -> Option<CandidateLine> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut depth: u8 = 0;
+    let mut multipv: u8 = 1;
+    let mut score: Option<EvalScore> = None;
+    let mut pv: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "depth" if i + 1 < tokens.len() => {
+                if let Ok(d) = tokens[i + 1].parse::<u8>() {
+                    depth = d;
+                }
+                i += 2;
+            }
+            "multipv" if i + 1 < tokens.len() => {
+                if let Ok(m) = tokens[i + 1].parse::<u8>() {
+                    multipv = m;
+                }
+                i += 2;
+            }
+            "upperbound" | "lowerbound" => {
+                return None;
+            }
+            "score" if i + 2 < tokens.len() => {
+                match tokens[i + 1] {
+                    "cp" => {
+                        if let Ok(cp) = tokens[i + 2].parse::<i32>() {
+                            score = Some(EvalScore::Centipawns(cp));
+                        }
+                    }
+                    "mate" => {
+                        if let Ok(m) = tokens[i + 2].parse::<i32>() {
+                            score = Some(EvalScore::Mate(m));
+                        }
+                    }
+                    _ => {}
+                }
+                i += 3;
+            }
+            "pv" if i + 1 < tokens.len() => {
+                for tok in &tokens[(i + 1)..] {
+                    if pv.len() >= 6 {
+                        break;
+                    }
+                    pv.push((*tok).to_string());
+                }
+                break;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let uci_move = pv.first()?.clone();
+    Some(CandidateLine {
+        rank: multipv,
+        uci_move,
+        eval: score,
+        pv,
+        depth,
+    })
 }
 
 /// Parses a UCI `info` line for `depth <d>`, `score cp/mate <n>`, and the first move after `pv`.
@@ -507,5 +713,19 @@ mod tests {
             parse_info_line_full(mpv1),
             (Some(12), Some(EvalScore::Centipawns(30)), Some("e2e4".to_string()))
         );
+    }
+
+    #[test]
+    fn test_parse_info_line_multipv() {
+        let mpv2 = "info depth 14 multipv 2 score cp -18 pv d2d4 d7d5 c2c4 e7e6";
+        let cand = parse_info_line_multipv(mpv2).expect("valid multipv 2");
+        assert_eq!(cand.rank, 2);
+        assert_eq!(cand.depth, 14);
+        assert_eq!(cand.uci_move, "d2d4");
+        assert_eq!(cand.eval, Some(EvalScore::Centipawns(-18)));
+        assert_eq!(cand.pv, vec!["d2d4", "d7d5", "c2c4", "e7e6"]);
+
+        let bound = "info depth 14 multipv 1 score cp 40 upperbound pv e2e4";
+        assert!(parse_info_line_multipv(bound).is_none());
     }
 }

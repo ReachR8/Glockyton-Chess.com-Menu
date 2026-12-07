@@ -1,9 +1,14 @@
-use crate::analyzer::{MoveAnalyzer, infer_uci_move, parse_board};
-use crate::engine::{self, EvalScore, MIN_ELO, StockfishEngine};
+use crate::analyzer::{
+    MoveAnalyzer, MoveRating, RatingSummary, infer_uci_move, parse_board, win_percent,
+};
+use crate::engine::{self, EvalScore, MIN_ELO, MIN_USER_ELO, StockfishEngine};
+use crate::explain::{self, MoveExplanation};
+use crate::human::{self, HumanPlayConfig, TempoPreset};
 use crate::license::{self, LicenseError, LicenseSession, SavedSession};
 use crate::openings::{
     self, OPENING_NONE_ID, OpeningPrefs, OpeningSide, RuntimeOpening, engine_best_opening,
 };
+use crate::themes::{AppPreferences, ArrowShape, HighlightStyle, ThemePalette, ThemePreset};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
@@ -17,17 +22,25 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    FindWindowW, GetCursorPos, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
 };
 use windows::core::w;
 use xcap::Monitor;
 use zeroize::Zeroize;
 
-const BRILLIANT_DISPLAY_DURATION: Duration = Duration::from_secs(3);
-const DEFAULT_BULLET_MOVETIME_MS: u16 = 50;
+const MOVE_RATING_DISPLAY_DURATION: Duration = Duration::from_millis(3500);
 const MIN_MOVETIME_MS: u16 = 15;
 const LICENSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveDrawer {
+    None,
+    Play,
+    Themes,
+    Openings,
+}
 
 struct LicenseCheckResult {
     saved_session: Option<SavedSession>,
@@ -47,10 +60,13 @@ struct OpeningRuntimeConfig {
 #[derive(Default)]
 struct OverlayState {
     best_move: Option<String>,
+    alt_moves: Vec<(String, Option<EvalScore>)>,
     current_fen: Option<String>,
     evaluation: Option<EvalScore>,
-    brilliant_dest_square: Option<String>,
-    brilliant_until: Option<Instant>,
+    explanation: Option<MoveExplanation>,
+    last_rating: Option<(MoveRating, String, i32, Instant)>,
+    rating_summary: RatingSummary,
+    thinking_until: Option<Instant>,
     status: String,
 }
 
@@ -67,12 +83,12 @@ pub struct ChessCoachApp {
     elo_shared: Arc<AtomicU16>,
     movetime_ms: u16,
     movetime_shared: Arc<AtomicU16>,
-    brilliant_enabled: bool,
-    brilliant_shared: Arc<AtomicBool>,
+    prefs: AppPreferences,
+    prefs_shared: Arc<Mutex<AppPreferences>>,
+    active_drawer: ActiveDrawer,
     opening_prefs: OpeningPrefs,
     opening_shared: Arc<Mutex<OpeningRuntimeConfig>>,
     paid_openings: Vec<RuntimeOpening>,
-    show_opening_search: bool,
     opening_search_query: String,
     opening_side_filter: Option<PlayerColor>,
     config: VisionConfig,
@@ -117,8 +133,10 @@ impl Default for ChessCoachApp {
             player_color: PlayerColor::White,
         });
 
-        let initial_elo = 1500;
-        let initial_movetime = DEFAULT_BULLET_MOVETIME_MS;
+        let prefs = AppPreferences::load();
+        let initial_elo = prefs.elo.clamp(MIN_USER_ELO, engine::MAX_ELO);
+        let initial_movetime = prefs.movetime_ms.clamp(MIN_MOVETIME_MS, 3000);
+        let prefs_shared = Arc::new(Mutex::new(prefs.clone()));
         let opening_prefs = OpeningPrefs::load();
         let paid_openings = vec![engine_best_opening()];
         let opening_shared = Arc::new(Mutex::new(OpeningRuntimeConfig {
@@ -174,12 +192,12 @@ impl Default for ChessCoachApp {
             elo_shared: Arc::new(AtomicU16::new(initial_elo)),
             movetime_ms: initial_movetime,
             movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
-            brilliant_enabled: false,
-            brilliant_shared: Arc::new(AtomicBool::new(false)),
+            prefs,
+            prefs_shared,
+            active_drawer: ActiveDrawer::None,
             opening_prefs,
             opening_shared,
             paid_openings,
-            show_opening_search: false,
             opening_search_query: String::new(),
             opening_side_filter: None,
             config,
@@ -330,7 +348,9 @@ impl ChessCoachApp {
             }
         }
         if !is_paid {
-            self.show_opening_search = false;
+            if self.active_drawer == ActiveDrawer::Openings {
+                self.active_drawer = ActiveDrawer::None;
+            }
             self.paid_openings = vec![engine_best_opening()];
         }
         if self.elo > session.max_elo {
@@ -341,6 +361,18 @@ impl ChessCoachApp {
             self.movetime_ms = session.max_movetime_ms;
             self.movetime_shared
                 .store(self.movetime_ms, Ordering::Relaxed);
+        }
+        self.sync_prefs(false);
+    }
+
+    fn sync_prefs(&mut self, persist: bool) {
+        self.prefs.elo = self.elo;
+        self.prefs.movetime_ms = self.movetime_ms;
+        if let Ok(mut guard) = self.prefs_shared.lock() {
+            *guard = self.prefs.clone();
+        }
+        if persist {
+            self.prefs.save();
         }
     }
 
@@ -356,7 +388,7 @@ impl ChessCoachApp {
     fn lock_session(&mut self, reason: String, clear_saved: bool) {
         self.stop_watching();
         self.calibrating = false;
-        self.show_opening_search = false;
+        self.active_drawer = ActiveDrawer::None;
         self.paid_openings = vec![engine_best_opening()];
         if let Ok(mut guard) = self.opening_shared.lock() {
             guard.allow_openings = false;
@@ -408,7 +440,7 @@ impl ChessCoachApp {
         let movetime_shared = Arc::clone(&self.movetime_shared);
         let max_elo_shared = Arc::clone(&self.max_elo_shared);
         let max_movetime_shared = Arc::clone(&self.max_movetime_shared);
-        let brilliant_shared = Arc::clone(&self.brilliant_shared);
+        let prefs_shared = Arc::clone(&self.prefs_shared);
         let opening_shared = Arc::clone(&self.opening_shared);
         let license_shared = Arc::clone(&self.license_shared);
         let overlay_state = Arc::clone(&self.overlay_state);
@@ -419,7 +451,9 @@ impl ChessCoachApp {
         self.show_overlay = true;
 
         if let Ok(mut st) = self.overlay_state.lock() {
-            st.status = "Watching board (Bullet mode)...".to_string();
+            st.rating_summary = RatingSummary::default();
+            st.last_rating = None;
+            st.status = "Watching board...".to_string();
         }
 
         thread::spawn(move || {
@@ -449,30 +483,42 @@ impl ChessCoachApp {
             let mut applied_elo = elo_shared
                 .load(Ordering::Relaxed)
                 .min(max_elo_shared.load(Ordering::Relaxed));
-            let _ = stockfish.set_elo(applied_elo);
+            let _ = stockfish.set_elo(applied_elo.max(MIN_ELO));
 
-            // Dedicated non-blocking worker for Brilliant Move analysis so depth-16 searches never delay bullet arrows
-            let (brilliant_tx, brilliant_rx) = mpsc::channel::<String>();
-            let brilliant_stop = Arc::clone(&stop_clone);
-            let brilliant_enabled_worker = Arc::clone(&brilliant_shared);
-            let brilliant_overlay = Arc::clone(&overlay_state);
-            let brilliant_ctx = ctx_clone.clone();
+            // Dedicated non-blocking worker for Paid-only Move Ratings (Brilliant to Blunder)
+            let (rating_tx, rating_rx) = mpsc::channel::<(String, bool)>();
+            let rating_stop = Arc::clone(&stop_clone);
+            let rating_prefs = Arc::clone(&prefs_shared);
+            let rating_license = Arc::clone(&license_shared);
+            let rating_overlay = Arc::clone(&overlay_state);
+            let rating_ctx = ctx_clone.clone();
             let player_color = config.player_color;
 
             thread::spawn(move || {
                 let mut analyzer = MoveAnalyzer::new(player_color);
                 let mut bg_stockfish: Option<StockfishEngine> = None;
 
-                while let Ok(mut fen) = brilliant_rx.recv() {
-                    if brilliant_stop.load(Ordering::Relaxed) {
+                while let Ok((mut fen, mut is_book)) = rating_rx.recv() {
+                    if rating_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    // Drain queued FENs so we always evaluate the latest board state
-                    while let Ok(newer) = brilliant_rx.try_recv() {
-                        fen = newer;
+                    while let Ok((newer_fen, newer_book)) = rating_rx.try_recv() {
+                        fen = newer_fen;
+                        is_book = newer_book;
                     }
 
-                    if !brilliant_enabled_worker.load(Ordering::Relaxed) {
+                    let is_paid = rating_license
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.tier != "lite_1d"))
+                        .unwrap_or(false);
+                    let ratings_on = rating_prefs
+                        .lock()
+                        .ok()
+                        .map(|p| p.move_ratings_enabled)
+                        .unwrap_or(false);
+
+                    if !is_paid || !ratings_on {
                         analyzer.sync_fen(&fen);
                         continue;
                     }
@@ -487,24 +533,27 @@ impl ChessCoachApp {
                     }
 
                     if let Some(ref mut sf) = bg_stockfish {
-                        if let Ok(Some(move_report)) = analyzer.process_fen(&fen, sf) {
-                            if move_report.is_brilliant {
-                                let dest = move_report
-                                    .played_move
-                                    .as_deref()
-                                    .and_then(|m| m.get(2..4))
-                                    .map(str::to_string);
-                                if let Ok(mut st) = brilliant_overlay.lock() {
-                                    st.brilliant_dest_square = dest;
-                                    st.brilliant_until =
-                                        Some(Instant::now() + BRILLIANT_DISPLAY_DURATION);
-                                    st.status = "!! Brilliant Move detected!".to_string();
-                                }
-                                brilliant_ctx.request_repaint();
-                                brilliant_ctx.request_repaint_of(ViewportId::from_hash_of(
-                                    "chess_board_overlay",
+                        if let Ok(Some(analysis)) = analyzer.process_fen_with_book(&fen, sf, is_book)
+                        {
+                            let dest = analysis
+                                .played_move
+                                .as_deref()
+                                .and_then(|m| m.get(2..4))
+                                .unwrap_or("")
+                                .to_string();
+                            if let Ok(mut st) = rating_overlay.lock() {
+                                st.rating_summary.record(analysis.rating, analysis.accuracy);
+                                st.last_rating = Some((
+                                    analysis.rating,
+                                    dest,
+                                    analysis.cp_loss,
+                                    Instant::now() + MOVE_RATING_DISPLAY_DURATION,
                                 ));
                             }
+                            rating_ctx.request_repaint();
+                            rating_ctx.request_repaint_of(ViewportId::from_hash_of(
+                                "chess_board_overlay",
+                            ));
                         }
                     }
                 }
@@ -521,27 +570,27 @@ impl ChessCoachApp {
                     .load(Ordering::Relaxed)
                     .min(max_elo_shared.load(Ordering::Relaxed));
                 if desired_elo != applied_elo {
-                    if let Ok(clamped) = stockfish.set_elo(desired_elo) {
-                        applied_elo = clamped;
+                    if let Ok(clamped) = stockfish.set_elo(desired_elo.max(MIN_ELO)) {
+                        applied_elo = desired_elo;
+                        let _ = clamped;
                     }
                 }
 
                 match tracker.capture_fen_fast(config.player_color) {
                     Ok(None) => {
-                        // Pixel buffer unchanged — zero classification needed
                         if let Some(pending) = pending_fen.take() {
-                            // Board settled on `pending`! Proceed immediately
                             if last_valid_fen.as_deref() != Some(pending.as_str()) {
                                 handle_settled_fen(
                                     pending,
                                     config.player_color,
                                     &mut game_state,
                                     &mut last_valid_fen,
-                                    &brilliant_tx,
+                                    &rating_tx,
                                     &mut stockfish,
                                     applied_elo,
                                     &movetime_shared,
                                     &max_movetime_shared,
+                                    &prefs_shared,
                                     &opening_shared,
                                     &license_shared,
                                     &stop_clone,
@@ -575,7 +624,6 @@ impl ChessCoachApp {
                             continue;
                         }
 
-                        // Wait 15ms once for animation settling; next identical frame triggers immediately
                         if pending_fen.as_deref() != Some(fen.as_str()) {
                             pending_fen = Some(fen);
                             thread::sleep(Duration::from_millis(15));
@@ -588,11 +636,12 @@ impl ChessCoachApp {
                             config.player_color,
                             &mut game_state,
                             &mut last_valid_fen,
-                            &brilliant_tx,
+                            &rating_tx,
                             &mut stockfish,
                             applied_elo,
                             &movetime_shared,
                             &max_movetime_shared,
+                            &prefs_shared,
                             &opening_shared,
                             &license_shared,
                             &stop_clone,
@@ -876,6 +925,22 @@ impl ChessCoachApp {
         let player_color = self.config.player_color;
         let ppp = ctx.pixels_per_point();
         let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
+        let is_paid = self
+            .license_session
+            .as_ref()
+            .is_some_and(|s| s.tier != "lite_1d");
+        let prefs = self.prefs.clone();
+        let pal = prefs.active_palette();
+
+        let eval_bar_outer_w = if prefs.show_eval_bar && region.x >= 20 {
+            18.0_f32
+        } else {
+            0.0_f32
+        };
+        let vp_x_phys = region.x as f32 - eval_bar_outer_w;
+        let vp_y_phys = region.y as f32;
+        let vp_x_log = vp_x_phys / ppp;
+        let vp_y_log = vp_y_phys / ppp;
 
         let builder = ViewportBuilder::default()
             .with_title("Chess Overlay")
@@ -884,9 +949,9 @@ impl ChessCoachApp {
             .with_always_on_top()
             .with_mouse_passthrough(true)
             .with_taskbar(false)
-            .with_position(Pos2::new(region.x as f32 / ppp, region.y as f32 / ppp))
+            .with_position(Pos2::new(vp_x_log, vp_y_log))
             .with_inner_size(Vec2::new(
-                (region.width.max(64) as f32) / ppp,
+                (region.width.max(64) as f32 + eval_bar_outer_w) / ppp,
                 (region.height.max(64) as f32) / ppp,
             ));
 
@@ -905,147 +970,294 @@ impl ChessCoachApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(overlay_ui, |ui| {
-                    let rect = ui.max_rect();
+                    let full_rect = ui.max_rect();
+                    let bar_shift = eval_bar_outer_w / ppp;
+                    let rect = Rect::from_min_max(
+                        Pos2::new(full_rect.left() + bar_shift, full_rect.top()),
+                        full_rect.max,
+                    );
                     let painter = ui.painter();
 
-                    let (best_move, current_fen, brilliant_dest, brilliant_active) = {
+                    let (best_move, alt_moves, current_fen, evaluation, explanation, last_rating) = {
                         let Ok(st) = self.overlay_state.lock() else {
                             return;
                         };
-                        let active = st
-                            .brilliant_until
-                            .is_some_and(|until| Instant::now() < until);
+                        let rating_active = st
+                            .last_rating
+                            .as_ref()
+                            .filter(|(_, _, _, until)| Instant::now() < *until)
+                            .map(|(r, sq, cp, _)| (*r, sq.clone(), *cp));
                         (
                             st.best_move.clone(),
+                            st.alt_moves.clone(),
                             st.current_fen.clone(),
-                            st.brilliant_dest_square.clone(),
-                            active,
+                            st.evaluation,
+                            st.explanation.clone(),
+                            rating_active,
                         )
                     };
 
-                    // Draw source/destination highlights + shadowed emerald arrow for Stockfish's best move
-                    if let Some(ref uci) = best_move {
-                        if let Some(((fr, fc), (tr, tc))) = parse_uci_move_coords(uci, player_color)
-                        {
-                            let src_rect = square_rect(rect, fr, fc);
-                            let dst_rect = square_rect(rect, tr, tc);
-                            painter.rect_filled(
-                                src_rect,
-                                CornerRadius::same(2),
-                                Color32::from_rgba_unmultiplied(46, 204, 113, 45),
-                            );
-                            painter.rect_stroke(
-                                dst_rect,
-                                CornerRadius::same(3),
-                                Stroke::new(2.0, Color32::from_rgba_unmultiplied(46, 204, 113, 150)),
-                                egui::StrokeKind::Inside,
-                            );
+                    if prefs.show_eval_bar {
+                        let bar_rect = if bar_shift > 0.0 {
+                            Rect::from_min_max(
+                                full_rect.min,
+                                Pos2::new(full_rect.left() + bar_shift - 3.0, full_rect.bottom()),
+                            )
+                        } else {
+                            Rect::from_min_max(
+                                rect.min,
+                                Pos2::new(rect.left() + 8.0, rect.bottom()),
+                            )
+                        };
+                        draw_eval_bar(painter, bar_rect, evaluation, player_color);
+                    }
 
-                            let from = src_rect.center();
-                            let to = dst_rect.center();
-                            draw_move_arrow(
-                                painter,
-                                from,
-                                to,
-                                Color32::from_rgba_unmultiplied(46, 204, 113, 225),
-                            );
-
-                            // Only show promotion popup when the moving piece is actually a pawn
-                            if current_fen
-                                .as_deref()
-                                .is_some_and(|f| is_pawn_promotion(f, uci))
+                    // Secondary Multi-Move Arrows (Paid Only)
+                    if is_paid && prefs.show_multi_arrows && !alt_moves.is_empty() {
+                        for (idx, (alt_uci, alt_eval)) in alt_moves.iter().take(2).enumerate() {
+                            if let Some(((fr, fc), (tr, tc))) =
+                                parse_uci_move_coords(alt_uci, player_color)
                             {
-                                if let Some(promo_label) = promotion_label(uci) {
-                                let mid = Pos2::new((from.x + to.x) * 0.5, from.y.min(to.y) - 24.0);
-                                let badge_size = Vec2::new(146.0, 26.0);
-                                let clamped_x = mid
-                                    .x
-                                    .clamp(rect.left() + badge_size.x * 0.5 + 4.0, rect.right() - badge_size.x * 0.5 - 4.0);
-                                let clamped_y = mid
-                                    .y
-                                    .clamp(rect.top() + badge_size.y * 0.5 + 4.0, rect.bottom() - badge_size.y * 0.5 - 4.0);
-                                let badge_rect = Rect::from_center_size(
-                                    Pos2::new(clamped_x, clamped_y),
-                                    badge_size,
+                                let from = square_center(rect, fr, fc);
+                                let to = square_center(rect, tr, tc);
+                                let alpha = if idx == 0 { 135u8 } else { 95u8 };
+                                let sec_col = Color32::from_rgba_unmultiplied(
+                                    pal.secondary.r(),
+                                    pal.secondary.g(),
+                                    pal.secondary.b(),
+                                    alpha,
                                 );
-                                painter.rect_filled(
-                                    badge_rect.translate(Vec2::new(1.5, 2.0)),
-                                    CornerRadius::same(6),
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                                draw_styled_arrow(
+                                    painter,
+                                    from,
+                                    to,
+                                    sec_col,
+                                    pal.accent,
+                                    ArrowShape::Sleek,
+                                    false,
+                                    false,
+                                    false,
+                                    1.0,
                                 );
-                                painter.rect_filled(
-                                    badge_rect,
-                                    CornerRadius::same(6),
-                                    Color32::from_rgba_unmultiplied(20, 108, 60, 240),
-                                );
-                                painter.rect_stroke(
-                                    badge_rect,
-                                    CornerRadius::same(6),
-                                    Stroke::new(1.5, Color32::from_rgb(130, 235, 175)),
-                                    egui::StrokeKind::Inside,
-                                );
-                                painter.text(
-                                    badge_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    promo_label,
-                                    FontId::proportional(14.0),
-                                    Color32::WHITE,
-                                );
+                                if let Some(ev) = alt_eval {
+                                    let ev_txt = explain::format_eval_short(Some(*ev));
+                                    let mid = Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+                                    let pill = Rect::from_center_size(mid, Vec2::new(40.0, 16.0));
+                                    painter.rect_filled(
+                                        pill,
+                                        CornerRadius::same(4),
+                                        Color32::from_rgba_unmultiplied(15, 18, 26, 210),
+                                    );
+                                    painter.text(
+                                        pill.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        ev_txt,
+                                        FontId::proportional(10.0),
+                                        Color32::from_rgb(220, 228, 240),
+                                    );
                                 }
                             }
                         }
                     }
 
-                    // Draw cyan Brilliant Move highlight and badge for 3 seconds
-                    if brilliant_active {
-                        if let Some(ref sq) = brilliant_dest {
-                            if let Some((r, c)) = parse_square_coords(sq, player_color) {
-                                let sq_rect = square_rect(rect, r, c);
-                                painter.rect_filled(
-                                    sq_rect,
-                                    CornerRadius::same(4),
-                                    Color32::from_rgba_unmultiplied(0, 229, 255, 95),
-                                );
-                                painter.rect_stroke(
-                                    sq_rect,
-                                    CornerRadius::same(4),
-                                    Stroke::new(3.0, Color32::from_rgb(0, 229, 255)),
-                                    egui::StrokeKind::Inside,
-                                );
+                    let mut hovered_arrow = false;
+                    let mut hover_anchor = rect.center();
+
+                    // Primary best move arrow + square highlights
+                    if let Some(ref uci) = best_move {
+                        if let Some(((fr, fc), (tr, tc))) = parse_uci_move_coords(uci, player_color)
+                        {
+                            let src_rect = square_rect(rect, fr, fc);
+                            let dst_rect = square_rect(rect, tr, tc);
+                            draw_square_highlight(
+                                painter,
+                                src_rect,
+                                dst_rect,
+                                prefs.highlight_style,
+                                pal,
+                            );
+
+                            let from = src_rect.center();
+                            let to = dst_rect.center();
+                            let pulse_scale = if prefs.effect_pulse {
+                                let t = ui.input(|i| i.time);
+                                0.85 + 0.15 * (t * 4.2).sin() as f32
+                            } else {
+                                1.0
+                            };
+
+                            draw_styled_arrow(
+                                painter,
+                                from,
+                                to,
+                                pal.primary,
+                                pal.accent,
+                                prefs.arrow_shape,
+                                prefs.effect_glow,
+                                prefs.effect_shadow,
+                                prefs.effect_pulse,
+                                pulse_scale,
+                            );
+
+                            if prefs.explain_mode {
+                                if let Some(cursor) = cursor_in_overlay(vp_x_log, vp_y_log, ppp) {
+                                    if dist_to_segment(cursor, from, to) <= 22.0
+                                        || dst_rect.expand(4.0).contains(cursor)
+                                    {
+                                        hovered_arrow = true;
+                                        hover_anchor = Pos2::new(
+                                            (from.x + to.x) * 0.5,
+                                            from.y.min(to.y) - 10.0,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if current_fen
+                                .as_deref()
+                                .is_some_and(|f| is_pawn_promotion(f, uci))
+                            {
+                                if let Some(promo_label) = promotion_label(uci) {
+                                    let mid = Pos2::new((from.x + to.x) * 0.5, from.y.min(to.y) - 24.0);
+                                    let badge_size = Vec2::new(146.0, 26.0);
+                                    let clamped_x = mid.x.clamp(
+                                        rect.left() + badge_size.x * 0.5 + 4.0,
+                                        rect.right() - badge_size.x * 0.5 - 4.0,
+                                    );
+                                    let clamped_y = mid.y.clamp(
+                                        rect.top() + badge_size.y * 0.5 + 4.0,
+                                        rect.bottom() - badge_size.y * 0.5 - 4.0,
+                                    );
+                                    let badge_rect = Rect::from_center_size(
+                                        Pos2::new(clamped_x, clamped_y),
+                                        badge_size,
+                                    );
+                                    painter.rect_filled(
+                                        badge_rect.translate(Vec2::new(1.5, 2.0)),
+                                        CornerRadius::same(6),
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+                                    );
+                                    painter.rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(6),
+                                        Color32::from_rgba_unmultiplied(20, 108, 60, 240),
+                                    );
+                                    painter.rect_stroke(
+                                        badge_rect,
+                                        CornerRadius::same(6),
+                                        Stroke::new(1.5, Color32::from_rgb(130, 235, 175)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    painter.text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        promo_label,
+                                        FontId::proportional(14.0),
+                                        Color32::WHITE,
+                                    );
+                                }
                             }
                         }
 
-                        // Cyan "!! Brilliant Move!" badge at top center of the overlay
-                        let badge_size = Vec2::new(190.0, 34.0);
-                        let badge_rect = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.top() + 26.0),
-                            badge_size,
-                        );
-                        painter.rect_filled(
-                            badge_rect.translate(Vec2::new(1.5, 2.5)),
-                            CornerRadius::same(8),
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                        );
-                        painter.rect_filled(
-                            badge_rect,
-                            CornerRadius::same(8),
-                            Color32::from_rgba_unmultiplied(0, 188, 212, 240),
-                        );
-                        painter.rect_stroke(
-                            badge_rect,
-                            CornerRadius::same(8),
-                            Stroke::new(2.0, Color32::from_rgb(178, 255, 255)),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.text(
-                            badge_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "!! Brilliant Move!",
-                            FontId::proportional(17.0),
-                            Color32::WHITE,
-                        );
+                        if prefs.explain_mode || prefs.effect_pulse {
+                            ui.ctx().request_repaint_after(Duration::from_millis(40));
+                        }
+                    }
 
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    // Explain Mode Hover Tooltip Card
+                    if hovered_arrow {
+                        if let Some(ref exp) = explanation {
+                            draw_explain_tooltip(painter, rect, hover_anchor, exp, pal);
+                        }
+                    }
+
+                    // Paid-Only Move Rating Badge & Toast Pill (Brilliant to Blunder)
+                    if is_paid {
+                        if let Some((rating, sq, cp_loss)) = last_rating {
+                            let (r, g, b) = rating.color_rgb();
+                            let badge_col = Color32::from_rgb(r, g, b);
+
+                            if !sq.is_empty() {
+                                if let Some((row, col)) = parse_square_coords(&sq, player_color) {
+                                    let sq_rect = square_rect(rect, row, col);
+                                    if rating == MoveRating::Brilliant {
+                                        painter.rect_stroke(
+                                            sq_rect,
+                                            CornerRadius::same(4),
+                                            Stroke::new(2.5, badge_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    let center = Pos2::new(
+                                        sq_rect.right() - 12.0,
+                                        sq_rect.top() + 12.0,
+                                    );
+                                    painter.circle_filled(
+                                        center + Vec2::new(1.0, 1.5),
+                                        11.0,
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                                    );
+                                    painter.circle_filled(center, 11.0, badge_col);
+                                    painter.circle_stroke(
+                                        center,
+                                        11.0,
+                                        Stroke::new(1.5, Color32::WHITE),
+                                    );
+                                    painter.text(
+                                        center,
+                                        egui::Align2::CENTER_CENTER,
+                                        rating.symbol(),
+                                        FontId::proportional(11.0),
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+
+                            let toast_text = if matches!(
+                                rating,
+                                MoveRating::Inaccuracy | MoveRating::Mistake | MoveRating::Blunder
+                            ) && cp_loss > 0
+                            {
+                                format!(
+                                    "{} {} (-{:.1})",
+                                    rating.symbol(),
+                                    rating.label(),
+                                    cp_loss as f64 / 100.0
+                                )
+                            } else {
+                                format!("{} {}", rating.symbol(), rating.label())
+                            };
+                            let toast_size = Vec2::new(178.0, 28.0);
+                            let toast_rect = Rect::from_center_size(
+                                Pos2::new(rect.center().x, rect.top() + 22.0),
+                                toast_size,
+                            );
+                            painter.rect_filled(
+                                toast_rect.translate(Vec2::new(1.5, 2.0)),
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                            );
+                            painter.rect_filled(
+                                toast_rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(r, g, b, 235),
+                            );
+                            painter.rect_stroke(
+                                toast_rect,
+                                CornerRadius::same(8),
+                                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                toast_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                toast_text,
+                                FontId::proportional(14.0),
+                                Color32::WHITE,
+                            );
+
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        }
                     }
                 });
         });
@@ -1383,7 +1595,7 @@ impl eframe::App for ChessCoachApp {
 
             let is_paid_tier = session.tier != "lite_1d";
 
-            if self.show_opening_search && is_paid_tier {
+            if self.active_drawer == ActiveDrawer::Openings && is_paid_tier {
                 ui.add_space(6.0);
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 225))
@@ -1400,7 +1612,7 @@ impl eframe::App for ChessCoachApp {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Close").clicked() {
-                                    self.show_opening_search = false;
+                                    self.active_drawer = ActiveDrawer::None;
                                 }
                             });
                         });
@@ -1579,16 +1791,212 @@ impl eframe::App for ChessCoachApp {
                                                 side_name, spec.name
                                             );
                                         }
-                                        self.show_opening_search = false;
+                                        self.active_drawer = ActiveDrawer::None;
                                     }
                                     ui.add_space(4.0);
                                 }
                             });
                     });
                 ui.add_space(6.0);
+            } else if self.active_drawer == ActiveDrawer::Play {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 228))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Play & Assist Settings")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(45, 212, 191)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Close").clicked() {
+                                    self.active_drawer = ActiveDrawer::None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let mut changed = false;
+                        changed |= ui
+                            .checkbox(&mut self.prefs.human_play, "Human-Like Play")
+                            .on_hover_text("Mirrors real human move choices for your Elo (500-3190)")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.prefs.blunder_protection, "Blunder Protection")
+                            .on_hover_text("Filters out obvious blunders & hanging pieces at your rating")
+                            .changed();
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(&mut self.prefs.smart_timing, "Smart Timing")
+                                .on_hover_text("Varies think delay by position complexity")
+                                .changed();
+                            if self.prefs.smart_timing {
+                                for tempo in [
+                                    TempoPreset::Bullet,
+                                    TempoPreset::Blitz,
+                                    TempoPreset::Rapid,
+                                    TempoPreset::Natural,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.prefs.tempo,
+                                            tempo,
+                                            tempo.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
+                        changed |= ui
+                            .checkbox(&mut self.prefs.explain_mode, "Explain Mode (Hover Arrow)")
+                            .on_hover_text("Hover over any move arrow to see why it is played")
+                            .changed();
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut self.prefs.show_eval_bar, "Eval Bar").changed();
+                            let ratings_resp = ui.add_enabled(
+                                is_paid_tier,
+                                egui::Checkbox::new(
+                                    &mut self.prefs.move_ratings_enabled,
+                                    "Move Ratings",
+                                ),
+                            );
+                            if !is_paid_tier {
+                                ratings_resp.on_disabled_hover_text("Paid tier required (Brilliant to Blunder)");
+                            } else if ratings_resp.changed() {
+                                changed = true;
+                            }
+                            let multi_resp = ui.add_enabled(
+                                is_paid_tier,
+                                egui::Checkbox::new(
+                                    &mut self.prefs.show_multi_arrows,
+                                    "Multi-Arrows",
+                                ),
+                            );
+                            if !is_paid_tier {
+                                multi_resp.on_disabled_hover_text("Paid tier required");
+                            } else if multi_resp.changed() {
+                                changed = true;
+                            }
+                        });
+                        if changed {
+                            self.sync_prefs(true);
+                        }
+                    });
+                ui.add_space(6.0);
+            } else if self.active_drawer == ActiveDrawer::Themes {
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 228))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Overlay Themes & Arrows")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(45, 212, 191)),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Close").clicked() {
+                                    self.active_drawer = ActiveDrawer::None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let mut changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Color:");
+                            for p in ThemePreset::ALL {
+                                if ui
+                                    .selectable_value(&mut self.prefs.theme_preset, p, p.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Arrow:");
+                            for s in ArrowShape::ALL {
+                                if ui
+                                    .selectable_value(&mut self.prefs.arrow_shape, s, s.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Square:");
+                            for h in HighlightStyle::ALL {
+                                if ui
+                                    .selectable_value(&mut self.prefs.highlight_style, h, h.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Effects:");
+                            changed |= ui.checkbox(&mut self.prefs.effect_glow, "Glow").changed();
+                            changed |= ui.checkbox(&mut self.prefs.effect_pulse, "Pulse").changed();
+                            changed |= ui.checkbox(&mut self.prefs.effect_shadow, "Shadow").changed();
+                        });
+                        if self.prefs.theme_preset == ThemePreset::Custom {
+                            ui.horizontal(|ui| {
+                                ui.label("Primary");
+                                let mut c1 = Color32::from_rgba_unmultiplied(
+                                    self.prefs.custom_primary[0],
+                                    self.prefs.custom_primary[1],
+                                    self.prefs.custom_primary[2],
+                                    self.prefs.custom_primary[3],
+                                );
+                                if ui.color_edit_button_srgba(&mut c1).changed() {
+                                    self.prefs.custom_primary = c1.to_array();
+                                    changed = true;
+                                }
+                                ui.label("Alt");
+                                let mut c2 = Color32::from_rgba_unmultiplied(
+                                    self.prefs.custom_secondary[0],
+                                    self.prefs.custom_secondary[1],
+                                    self.prefs.custom_secondary[2],
+                                    self.prefs.custom_secondary[3],
+                                );
+                                if ui.color_edit_button_srgba(&mut c2).changed() {
+                                    self.prefs.custom_secondary = c2.to_array();
+                                    changed = true;
+                                }
+                                ui.label("Square");
+                                let mut c3 = Color32::from_rgba_unmultiplied(
+                                    self.prefs.custom_highlight[0],
+                                    self.prefs.custom_highlight[1],
+                                    self.prefs.custom_highlight[2],
+                                    self.prefs.custom_highlight[3],
+                                );
+                                if ui.color_edit_button_srgba(&mut c3).changed() {
+                                    self.prefs.custom_highlight = c3.to_array();
+                                    changed = true;
+                                }
+                            });
+                        }
+                        if changed {
+                            self.sync_prefs(true);
+                        }
+                    });
+                ui.add_space(6.0);
             } else {
                 // Leave open space above the bottom control dock so background art stays prominent
-                let dock_height = if self.show_bounds { 294.0 } else { 262.0 };
+                let dock_height = if self.show_bounds { 300.0 } else { 268.0 };
                 let spacer = (ui.available_height() - dock_height).max(8.0);
                 ui.add_space(spacer);
             }
@@ -1603,10 +2011,19 @@ impl eframe::App for ChessCoachApp {
                     ui.horizontal(|ui| {
                         ui.label("Elo");
                         if ui
-                            .add(egui::Slider::new(&mut self.elo, MIN_ELO..=session.max_elo))
+                            .add(egui::Slider::new(&mut self.elo, MIN_USER_ELO..=session.max_elo))
                             .changed()
                         {
                             self.elo_shared.store(self.elo, Ordering::Relaxed);
+                            self.sync_prefs(true);
+                        }
+                        if self.prefs.human_play {
+                            ui.label(
+                                egui::RichText::new("Human")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(45, 212, 191)),
+                            );
                         }
                     });
 
@@ -1621,6 +2038,7 @@ impl eframe::App for ChessCoachApp {
                         {
                             self.movetime_shared
                                 .store(self.movetime_ms, Ordering::Relaxed);
+                            self.sync_prefs(true);
                         }
                     });
 
@@ -1643,6 +2061,7 @@ impl eframe::App for ChessCoachApp {
                             } else if resp.clicked() {
                                 self.movetime_ms = ms;
                                 self.movetime_shared.store(ms, Ordering::Relaxed);
+                                self.sync_prefs(true);
                             }
                         }
                     });
@@ -1661,12 +2080,21 @@ impl eframe::App for ChessCoachApp {
                         }
                         ui.separator();
                         ui.checkbox(&mut self.show_overlay, "Overlay");
-                        if ui
-                            .checkbox(&mut self.brilliant_enabled, "Brilliant")
-                            .changed()
-                        {
-                            self.brilliant_shared
-                                .store(self.brilliant_enabled, Ordering::Relaxed);
+                        let play_on = self.active_drawer == ActiveDrawer::Play;
+                        if ui.selectable_label(play_on, "Play").clicked() {
+                            self.active_drawer = if play_on {
+                                ActiveDrawer::None
+                            } else {
+                                ActiveDrawer::Play
+                            };
+                        }
+                        let theme_on = self.active_drawer == ActiveDrawer::Themes;
+                        if ui.selectable_label(theme_on, "Themes").clicked() {
+                            self.active_drawer = if theme_on {
+                                ActiveDrawer::None
+                            } else {
+                                ActiveDrawer::Themes
+                            };
                         }
                     });
 
@@ -1684,23 +2112,28 @@ impl eframe::App for ChessCoachApp {
                                     }
                                 })
                                 .unwrap_or_else(|| "Engine Best (No Book)".to_string());
+                            let book_on = self.active_drawer == ActiveDrawer::Openings;
                             if ui
-                                .selectable_label(self.show_opening_search, label)
+                                .selectable_label(book_on, label)
                                 .on_hover_text("Click to search & choose openings")
                                 .clicked()
                             {
-                                self.show_opening_search = !self.show_opening_search;
+                                self.active_drawer = if book_on {
+                                    ActiveDrawer::None
+                                } else {
+                                    ActiveDrawer::Openings
+                                };
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .button(if self.show_opening_search {
-                                        "Hide"
-                                    } else {
-                                        "Search"
-                                    })
+                                    .button(if book_on { "Hide" } else { "Search" })
                                     .clicked()
                                 {
-                                    self.show_opening_search = !self.show_opening_search;
+                                    self.active_drawer = if book_on {
+                                        ActiveDrawer::None
+                                    } else {
+                                        ActiveDrawer::Openings
+                                    };
                                 }
                             });
                         } else {
@@ -1808,6 +2241,17 @@ impl eframe::App for ChessCoachApp {
                                     .color(Color32::from_rgb(72, 219, 132)),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if is_paid_tier && st.rating_summary.move_count > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Acc {:.1}%",
+                                            st.rating_summary.mean_accuracy()
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(45, 212, 191)),
+                                    );
+                                }
                                 if let Some(eval) = st.evaluation {
                                     ui.label(
                                         egui::RichText::new(format!("{}", eval))
@@ -1874,26 +2318,31 @@ fn handle_settled_fen(
     player_color: PlayerColor,
     game_state: &mut GameState,
     last_valid_fen: &mut Option<String>,
-    brilliant_tx: &mpsc::Sender<String>,
+    rating_tx: &mpsc::Sender<(String, bool)>,
     stockfish: &mut StockfishEngine,
     applied_elo: u16,
     movetime_shared: &Arc<AtomicU16>,
     max_movetime_shared: &Arc<AtomicU16>,
+    prefs_shared: &Arc<Mutex<AppPreferences>>,
     opening_shared: &Arc<Mutex<OpeningRuntimeConfig>>,
     license_shared: &Arc<Mutex<Option<LicenseSession>>>,
     stop_flag: &Arc<AtomicBool>,
     overlay_state: &Arc<Mutex<OverlayState>>,
     ctx: &egui::Context,
 ) {
-    let lease_limits = license_shared.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .and_then(|sess| sess.verify_live_lease().ok().map(|_| (sess.max_elo, sess.max_movetime_ms)))
+    let lease_info = license_shared.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|sess| {
+            sess.verify_live_lease()
+                .ok()
+                .map(|_| (sess.max_elo, sess.max_movetime_ms, sess.tier != "lite_1d"))
+        })
     });
-    let Some((_lease_max_elo, lease_max_movetime)) = lease_limits else {
+    let Some((_lease_max_elo, lease_max_movetime, is_paid_tier)) = lease_info else {
         stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut st) = overlay_state.lock() {
             st.best_move = None;
+            st.alt_moves.clear();
+            st.explanation = None;
             st.status = "License lease invalid or expired.".to_string();
         }
         ctx.request_repaint();
@@ -1907,23 +2356,6 @@ fn handle_settled_fen(
 
     *last_valid_fen = Some(fen.clone());
     let fen = game_state.update_and_format_fen(&fen, player_color);
-    let _ = brilliant_tx.send(fen.clone());
-
-    if let Ok(mut st) = overlay_state.lock() {
-        st.current_fen = Some(fen.clone());
-    }
-
-    if player_just_moved {
-        if let Ok(mut st) = overlay_state.lock() {
-            st.best_move = None;
-            if st.brilliant_until.is_none_or(|u| Instant::now() >= u) {
-                st.status = "Waiting for opponent's move...".to_string();
-            }
-        }
-        ctx.request_repaint();
-        ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
-        return;
-    }
 
     let book_choice = opening_shared.lock().ok().and_then(|guard| {
         if !guard.allow_openings {
@@ -1943,10 +2375,41 @@ fn handle_settled_fen(
         )
     });
 
+    let _ = rating_tx.send((fen.clone(), book_choice.is_some()));
+
+    if let Ok(mut st) = overlay_state.lock() {
+        st.current_fen = Some(fen.clone());
+    }
+
+    if player_just_moved {
+        if let Ok(mut st) = overlay_state.lock() {
+            st.best_move = None;
+            st.alt_moves.clear();
+            st.explanation = None;
+            if st.last_rating.as_ref().is_none_or(|(_, _, _, u)| Instant::now() >= *u) {
+                st.status = "Waiting for opponent's move...".to_string();
+            }
+        }
+        ctx.request_repaint();
+        ctx.request_repaint_of(ViewportId::from_hash_of("chess_board_overlay"));
+        return;
+    }
+
     if let Some((opening_name, book_mv)) = book_choice {
+        let exp = explain::explain_move(
+            &fen,
+            &book_mv,
+            &[book_mv.clone()],
+            None,
+            player_color,
+            Some(&opening_name),
+            None,
+        );
         if let Ok(mut st) = overlay_state.lock() {
             st.best_move = Some(book_mv.clone());
+            st.alt_moves.clear();
             st.evaluation = None;
+            st.explanation = Some(exp);
             st.status = format!("{}: {}", opening_name, book_mv);
         }
         ctx.request_repaint();
@@ -1954,15 +2417,129 @@ fn handle_settled_fen(
         return;
     }
 
+    let prefs_snap = prefs_shared
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let movetime_ms = movetime_shared
         .load(Ordering::Relaxed)
         .min(max_movetime_shared.load(Ordering::Relaxed))
         .min(lease_max_movetime) as u64;
+    let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
+
+    let use_multipv = prefs_snap.human_play
+        || applied_elo < MIN_ELO
+        || (is_paid_tier && prefs_snap.show_multi_arrows);
+
+    if use_multipv {
+        let multipv = if prefs_snap.human_play || applied_elo < MIN_ELO {
+            5
+        } else {
+            3
+        };
+        let _ = stockfish.set_limit_strength(false);
+        let mpv_res =
+            stockfish.analyze_multipv_movetime(&fen, movetime_ms, multipv, Some(stop_flag.as_ref()));
+        let _ = stockfish.set_limit_strength(true);
+
+        if stop_flag.load(Ordering::Relaxed) {
+            return;
+        }
+
+        match mpv_res {
+            Ok(candidates) => {
+                let human_cfg = HumanPlayConfig {
+                    enabled: prefs_snap.human_play,
+                    target_elo: applied_elo,
+                    smart_timing: prefs_snap.smart_timing,
+                    blunder_protection: prefs_snap.blunder_protection,
+                    tempo: prefs_snap.tempo,
+                };
+                if let Some(sel) = human::select_human_move(&candidates, human_cfg) {
+                    if sel.smart_delay_ms > 0 {
+                        let deadline = Instant::now() + Duration::from_millis(sel.smart_delay_ms);
+                        if let Ok(mut st) = overlay_state.lock() {
+                            st.best_move = None;
+                            st.alt_moves.clear();
+                            st.thinking_until = Some(deadline);
+                            st.status = format!(
+                                "Thinking ({} · {}ms)...",
+                                sel.complexity, sel.smart_delay_ms
+                            );
+                        }
+                        ctx.request_repaint();
+                        while Instant::now() < deadline {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+
+                    let exp = explain::explain_move(
+                        &fen,
+                        &sel.chosen.uci_move,
+                        &sel.chosen.pv,
+                        sel.chosen.eval,
+                        player_color,
+                        None,
+                        if sel.humanized_alt {
+                            Some(sel.cp_loss)
+                        } else {
+                            None
+                        },
+                    );
+                    let alts: Vec<(String, Option<EvalScore>)> =
+                        if is_paid_tier && prefs_snap.show_multi_arrows {
+                            candidates
+                                .iter()
+                                .filter(|c| c.uci_move != sel.chosen.uci_move)
+                                .take(2)
+                                .map(|c| (c.uci_move.clone(), c.eval))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    if let Ok(mut st) = overlay_state.lock() {
+                        st.thinking_until = None;
+                        st.best_move = Some(sel.chosen.uci_move.clone());
+                        st.alt_moves = alts;
+                        st.evaluation = sel.chosen.eval;
+                        st.status = if sel.humanized_alt {
+                            format!(
+                                "Human #{}: {} ({}ms)",
+                                sel.best_rank, exp.san, movetime_ms
+                            )
+                        } else {
+                            format!("Best: {} ({}ms)", exp.san, movetime_ms)
+                        };
+                        st.explanation = Some(exp);
+                    }
+                }
+            }
+            Err(err) => {
+                if let Ok(mut st) = overlay_state.lock() {
+                    st.status = format!("Stockfish restarted after error: {}", err);
+                }
+                if let Ok(mut fresh) = StockfishEngine::spawn() {
+                    if fresh.init_uci().is_ok() {
+                        let _ = fresh.configure_for_bullet();
+                        let _ = fresh.set_elo(applied_elo.max(MIN_ELO));
+                        *stockfish = fresh;
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+        ctx.request_repaint_of(overlay_id);
+        return;
+    }
+
     let mut displayed_move: Option<String> = None;
     let mut candidate_move = String::new();
     let mut candidate_streak: u8 = 0;
     let mut last_update_at: Option<Instant> = None;
-    let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
 
     let analysis_res = stockfish.analyze_fen_movetime_streaming(
         &fen,
@@ -1999,6 +2576,7 @@ fn handle_settled_fen(
                 last_update_at = Some(Instant::now());
                 if let Ok(mut st) = overlay_state.lock() {
                     st.best_move = Some(pv_move.to_string());
+                    st.alt_moves.clear();
                     st.evaluation = eval;
                     st.status = format!("Best: {} (d{})", pv_move, depth);
                 }
@@ -2014,15 +2592,31 @@ fn handle_settled_fen(
 
     match analysis_res {
         Ok(analysis) => {
-            if let Ok(mut st) = overlay_state.lock() {
-                if analysis.best_move == "(none)" {
+            if analysis.best_move == "(none)" {
+                if let Ok(mut st) = overlay_state.lock() {
                     st.status = format!("No legal move for FEN: {}", fen);
                     st.best_move = None;
-                } else {
-                    st.status = format!("Best: {} ({}ms)", analysis.best_move, movetime_ms);
-                    st.best_move = Some(analysis.best_move);
+                    st.alt_moves.clear();
+                    st.explanation = None;
+                    st.evaluation = analysis.evaluation;
                 }
-                st.evaluation = analysis.evaluation;
+            } else {
+                let exp = explain::explain_move(
+                    &fen,
+                    &analysis.best_move,
+                    &analysis.pv,
+                    analysis.evaluation,
+                    player_color,
+                    None,
+                    None,
+                );
+                if let Ok(mut st) = overlay_state.lock() {
+                    st.status = format!("Best: {} ({}ms)", exp.san, movetime_ms);
+                    st.best_move = Some(analysis.best_move);
+                    st.alt_moves.clear();
+                    st.evaluation = analysis.evaluation;
+                    st.explanation = Some(exp);
+                }
             }
         }
         Err(err) => {
@@ -2032,7 +2626,7 @@ fn handle_settled_fen(
             if let Ok(mut fresh) = StockfishEngine::spawn() {
                 if fresh.init_uci().is_ok() {
                     let _ = fresh.configure_for_bullet();
-                    let _ = fresh.set_elo(applied_elo);
+                    let _ = fresh.set_elo(applied_elo.max(MIN_ELO));
                     *stockfish = fresh;
                 }
             }
@@ -2126,8 +2720,149 @@ fn promotion_label(uci: &str) -> Option<&'static str> {
     }
 }
 
-/// Draws a shadowed, highlighted move arrow from `from` to `to`.
-fn draw_move_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32) {
+fn cursor_in_overlay(vp_x_log: f32, vp_y_log: f32, ppp: f32) -> Option<Pos2> {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some(Pos2::new(
+            pt.x as f32 / ppp - vp_x_log,
+            pt.y as f32 / ppp - vp_y_log,
+        ))
+    } else {
+        None
+    }
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-4 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    (p - proj).length()
+}
+
+fn draw_eval_bar(
+    painter: &egui::Painter,
+    bar_rect: Rect,
+    eval: Option<EvalScore>,
+    perspective: PlayerColor,
+) {
+    let wp = eval.map(win_percent).unwrap_or(50.0) as f32 / 100.0;
+    let player_frac = wp.clamp(0.04, 0.96);
+    let bottom_h = bar_rect.height() * player_frac;
+    let split_y = bar_rect.bottom() - bottom_h;
+
+    let (top_col, bottom_col) = match perspective {
+        PlayerColor::White => (Color32::from_rgb(32, 36, 44), Color32::from_rgb(236, 240, 248)),
+        PlayerColor::Black => (Color32::from_rgb(236, 240, 248), Color32::from_rgb(32, 36, 44)),
+    };
+    let top_rect = Rect::from_min_max(bar_rect.min, Pos2::new(bar_rect.right(), split_y));
+    let bot_rect = Rect::from_min_max(Pos2::new(bar_rect.left(), split_y), bar_rect.max);
+
+    painter.rect_filled(top_rect, CornerRadius::same(3), top_col);
+    painter.rect_filled(bot_rect, CornerRadius::same(3), bottom_col);
+    painter.rect_stroke(
+        bar_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+        egui::StrokeKind::Inside,
+    );
+
+    if bar_rect.width() >= 11.0 {
+        if let Some(ev) = eval {
+            let txt = explain::format_eval_short(Some(ev));
+            let text_col = if player_frac >= 0.5 {
+                match perspective {
+                    PlayerColor::White => Color32::from_rgb(18, 20, 24),
+                    PlayerColor::Black => Color32::WHITE,
+                }
+            } else {
+                match perspective {
+                    PlayerColor::White => Color32::WHITE,
+                    PlayerColor::Black => Color32::from_rgb(18, 20, 24),
+                }
+            };
+            let pos = if player_frac >= 0.5 {
+                Pos2::new(bar_rect.center().x, bar_rect.bottom() - 10.0)
+            } else {
+                Pos2::new(bar_rect.center().x, bar_rect.top() + 10.0)
+            };
+            painter.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                txt,
+                FontId::proportional(8.5),
+                text_col,
+            );
+        }
+    }
+}
+
+fn draw_square_highlight(
+    painter: &egui::Painter,
+    src_rect: Rect,
+    dst_rect: Rect,
+    style: HighlightStyle,
+    pal: ThemePalette,
+) {
+    let border_col = Color32::from_rgba_unmultiplied(pal.primary.r(), pal.primary.g(), pal.primary.b(), 175);
+    match style {
+        HighlightStyle::FillAndBorder => {
+            painter.rect_filled(src_rect, CornerRadius::same(2), pal.highlight);
+            painter.rect_stroke(
+                dst_rect,
+                CornerRadius::same(3),
+                Stroke::new(2.0, border_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+        HighlightStyle::CornerBrackets => {
+            let arm = (dst_rect.width() * 0.24).clamp(6.0, 14.0);
+            let stroke = Stroke::new(2.5, border_col);
+            for (cx, cy, dx, dy) in [
+                (dst_rect.left() + 2.0, dst_rect.top() + 2.0, 1.0, 1.0),
+                (dst_rect.right() - 2.0, dst_rect.top() + 2.0, -1.0, 1.0),
+                (dst_rect.left() + 2.0, dst_rect.bottom() - 2.0, 1.0, -1.0),
+                (dst_rect.right() - 2.0, dst_rect.bottom() - 2.0, -1.0, -1.0),
+            ] {
+                let c = Pos2::new(cx, cy);
+                painter.line_segment([c, Pos2::new(cx + arm * dx, cy)], stroke);
+                painter.line_segment([c, Pos2::new(cx, cy + arm * dy)], stroke);
+            }
+            painter.rect_filled(
+                src_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(pal.highlight.r(), pal.highlight.g(), pal.highlight.b(), 28),
+            );
+        }
+        HighlightStyle::Ring => {
+            let radius = dst_rect.width().min(dst_rect.height()) * 0.36;
+            painter.circle_stroke(dst_rect.center(), radius, Stroke::new(2.5, border_col));
+            painter.circle_filled(src_rect.center(), 6.0, border_col);
+        }
+        HighlightStyle::SubtleTint => {
+            painter.rect_filled(src_rect, CornerRadius::same(2), pal.highlight);
+            painter.rect_filled(dst_rect, CornerRadius::same(2), pal.highlight);
+        }
+        HighlightStyle::None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_arrow(
+    painter: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    color: Color32,
+    accent: Color32,
+    shape: ArrowShape,
+    glow: bool,
+    shadow: bool,
+    _pulse: bool,
+    scale: f32,
+) {
     let delta = to - from;
     let len = delta.length();
     if len < 1.0 {
@@ -2136,34 +2871,117 @@ fn draw_move_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32
     let dir = delta / len;
     let perp = Vec2::new(-dir.y, dir.x);
 
-    let head_len = 25.0_f32.min(len * 0.42);
-    let head_half_width = 15.5;
+    let (shaft_w, head_len_base, head_hw_base) = match shape {
+        ArrowShape::Classic => (10.5, 25.0, 15.5),
+        ArrowShape::Sleek => (7.0, 22.0, 12.0),
+        ArrowShape::Curved => (9.0, 23.0, 14.0),
+        ArrowShape::Bold => (13.5, 29.0, 18.5),
+        ArrowShape::Minimal => (4.5, 17.0, 9.5),
+    };
+    let head_len = (head_len_base * scale).min(len * 0.42);
+    let head_half_width = head_hw_base * scale;
     let start = from + dir * 6.0;
+
+    if shape == ArrowShape::Curved {
+        let ctrl = Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5) + perp * (len * 0.16);
+        let tip_dir_raw = to - ctrl;
+        let tip_dir = if tip_dir_raw.length() > 0.5 {
+            tip_dir_raw.normalized()
+        } else {
+            dir
+        };
+        let tip_perp = Vec2::new(-tip_dir.y, tip_dir.x);
+        let shaft_end = to - tip_dir * head_len;
+
+        let mut pts = Vec::with_capacity(13);
+        for i in 0..=12 {
+            let t = i as f32 / 12.0;
+            let omt = 1.0 - t;
+            let p = Pos2::new(
+                start.x * (omt * omt) + ctrl.x * (2.0 * omt * t) + shaft_end.x * (t * t),
+                start.y * (omt * omt) + ctrl.y * (2.0 * omt * t) + shaft_end.y * (t * t),
+            );
+            pts.push(p);
+        }
+
+        if shadow {
+            let off = Vec2::new(1.5, 2.0);
+            let sc = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
+            let spts: Vec<Pos2> = pts.iter().map(|p| *p + off).collect();
+            painter.add(Shape::line(spts, Stroke::new(shaft_w * scale, sc)));
+            painter.add(Shape::convex_polygon(
+                vec![
+                    to + off,
+                    shaft_end + tip_perp * head_half_width + off,
+                    shaft_end - tip_perp * head_half_width + off,
+                ],
+                sc,
+                Stroke::NONE,
+            ));
+        }
+        if glow {
+            let gc = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55);
+            painter.add(Shape::line(pts.clone(), Stroke::new(shaft_w * scale + 7.0, gc)));
+        }
+        painter.circle_filled(start, shaft_w * 0.5 * scale, color);
+        painter.add(Shape::line(pts, Stroke::new(shaft_w * scale, color)));
+        painter.add(Shape::convex_polygon(
+            vec![
+                to,
+                shaft_end + tip_perp * head_half_width,
+                shaft_end - tip_perp * head_half_width,
+            ],
+            color,
+            Stroke::NONE,
+        ));
+        return;
+    }
+
     let shaft_end = to - dir * head_len;
+    if shadow {
+        let shadow_offset = Vec2::new(1.5, 2.0);
+        let shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
+        painter.circle_filled(start + shadow_offset, shaft_w * 0.52 * scale, shadow_color);
+        painter.line_segment(
+            [start + shadow_offset, shaft_end + shadow_offset],
+            Stroke::new(shaft_w * scale, shadow_color),
+        );
+        painter.add(Shape::convex_polygon(
+            vec![
+                to + shadow_offset,
+                shaft_end + perp * head_half_width + shadow_offset,
+                shaft_end - perp * head_half_width + shadow_offset,
+            ],
+            shadow_color,
+            Stroke::NONE,
+        ));
+    }
 
-    let shadow_offset = Vec2::new(1.5, 2.0);
-    let shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 105);
-    painter.circle_filled(start + shadow_offset, 5.5, shadow_color);
-    painter.line_segment(
-        [start + shadow_offset, shaft_end + shadow_offset],
-        Stroke::new(10.5, shadow_color),
-    );
-    painter.add(Shape::convex_polygon(
-        vec![
-            to + shadow_offset,
-            shaft_end + perp * head_half_width + shadow_offset,
-            shaft_end - perp * head_half_width + shadow_offset,
-        ],
-        shadow_color,
-        Stroke::NONE,
-    ));
+    if glow {
+        let glow_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55);
+        painter.line_segment([start, shaft_end], Stroke::new(shaft_w * scale + 7.0, glow_color));
+        painter.add(Shape::convex_polygon(
+            vec![
+                to + dir * 2.5,
+                shaft_end + perp * (head_half_width + 3.5),
+                shaft_end - perp * (head_half_width + 3.5),
+            ],
+            glow_color,
+            Stroke::NONE,
+        ));
+    }
 
-    painter.circle_filled(start, 5.5, color);
-    painter.line_segment([start, shaft_end], Stroke::new(10.5, color));
-    painter.line_segment(
-        [start, shaft_end],
-        Stroke::new(3.0, Color32::from_rgba_unmultiplied(180, 255, 210, 85)),
-    );
+    painter.circle_filled(start, shaft_w * 0.52 * scale, color);
+    painter.line_segment([start, shaft_end], Stroke::new(shaft_w * scale, color));
+    if shape != ArrowShape::Minimal {
+        painter.line_segment(
+            [start, shaft_end],
+            Stroke::new(
+                (shaft_w * 0.28 * scale).max(1.5),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85),
+            ),
+        );
+    }
     painter.add(Shape::convex_polygon(
         vec![
             to,
@@ -2173,6 +2991,78 @@ fn draw_move_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32
         color,
         Stroke::NONE,
     ));
+}
+
+fn draw_explain_tooltip(
+    painter: &egui::Painter,
+    board_rect: Rect,
+    anchor: Pos2,
+    exp: &MoveExplanation,
+    pal: ThemePalette,
+) {
+    let w = 236.0_f32.min((board_rect.width() - 12.0).max(180.0));
+    let mut lines: Vec<(String, Color32, f32, bool)> = Vec::new();
+    let header = if exp.eval_text.is_empty() {
+        exp.san.clone()
+    } else {
+        format!("{}  ({})", exp.san, exp.eval_text)
+    };
+    lines.push((header, Color32::WHITE, 13.0, true));
+    lines.push((exp.headline.clone(), pal.primary, 11.5, true));
+    for r in &exp.reasons {
+        lines.push((format!("• {}", r), Color32::from_rgb(215, 222, 232), 10.5, false));
+    }
+    if !exp.pv_san.is_empty() {
+        lines.push((
+            format!("Line: {}", exp.pv_san),
+            Color32::from_rgb(155, 170, 190),
+            10.0,
+            false,
+        ));
+    }
+    if let Some(ref tag) = exp.extra_tag {
+        lines.push((tag.clone(), Color32::from_rgb(251, 191, 36), 10.0, true));
+    }
+
+    let h = 14.0 + (lines.len() as f32) * 16.0;
+    let cx = anchor.x.clamp(
+        board_rect.left() + w * 0.5 + 6.0,
+        board_rect.right() - w * 0.5 - 6.0,
+    );
+    let cy = (anchor.y - h * 0.5).clamp(
+        board_rect.top() + h * 0.5 + 6.0,
+        board_rect.bottom() - h * 0.5 - 6.0,
+    );
+    let card = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(w, h));
+
+    painter.rect_filled(
+        card.translate(Vec2::new(2.0, 3.0)),
+        CornerRadius::same(8),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+    );
+    painter.rect_filled(
+        card,
+        CornerRadius::same(8),
+        Color32::from_rgba_unmultiplied(13, 16, 23, 240),
+    );
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(8),
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(pal.primary.r(), pal.primary.g(), pal.primary.b(), 190)),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut y = card.top() + 9.0;
+    for (text, col, size, _bold) in lines {
+        painter.text(
+            Pos2::new(card.left() + 10.0, y),
+            egui::Align2::LEFT_TOP,
+            text,
+            FontId::proportional(size),
+            col,
+        );
+        y += 16.0;
+    }
 }
 
 #[cfg(test)]

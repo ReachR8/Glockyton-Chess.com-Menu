@@ -8,6 +8,7 @@ use eframe::egui::{
 pub struct UiPalette {
     pub accent: Color32,
     pub accent_light: Color32,
+    pub bg_base: Color32,
     pub card_bg: Color32,
     pub card_border: Color32,
     pub pill_bg: Color32,
@@ -24,16 +25,20 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 impl UiPalette {
     pub fn from_theme(pal: ThemePalette) -> Self {
         let accent = Color32::from_rgb(pal.primary.r(), pal.primary.g(), pal.primary.b());
-        let accent_light = lerp_color(accent, Color32::WHITE, 0.45);
-        let card_border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52);
+        let accent_light = lerp_color(accent, Color32::WHITE, 0.35);
+        let dark_base = lerp_color(pal.bg_base, Color32::BLACK, 0.45);
+        let card_bg = Color32::from_rgba_unmultiplied(dark_base.r(), dark_base.g(), dark_base.b(), 158);
+        let pill_bg = Color32::from_rgba_unmultiplied(dark_base.r(), dark_base.g(), dark_base.b(), 198);
+        let card_border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
         Self {
             accent,
             accent_light,
-            card_bg: Color32::from_rgba_unmultiplied(11, 8, 11, 152),
+            bg_base: pal.bg_base,
+            card_bg,
             card_border,
-            pill_bg: Color32::from_rgba_unmultiplied(8, 7, 10, 178),
-            text: Color32::from_rgb(245, 246, 250),
-            muted: Color32::from_rgb(162, 166, 178),
+            pill_bg,
+            text: Color32::from_rgb(244, 246, 250),
+            muted: Color32::from_rgb(168, 174, 188),
         }
     }
 }
@@ -68,24 +73,21 @@ pub fn draw_icon(
     let stroke = Stroke::new(1.5, color);
     match kind {
         IconKind::AppLogo => {
-            // Stylized torch/chess crown flame
+            // Geometric Knight profile silhouette for Glockyton
+            let knight = vec![
+                Pos2::new(center.x - r * 0.48, center.y + r * 0.58),
+                Pos2::new(center.x - r * 0.25, center.y - r * 0.02),
+                Pos2::new(center.x - r * 0.56, center.y - r * 0.08),
+                Pos2::new(center.x - r * 0.14, center.y - r * 0.68),
+                Pos2::new(center.x + r * 0.24, center.y - r * 0.44),
+                Pos2::new(center.x + r * 0.52, center.y + r * 0.58),
+            ];
+            painter.add(Shape::convex_polygon(knight, color, Stroke::NONE));
             let base = Rect::from_center_size(
-                Pos2::new(center.x, center.y + r * 0.48),
-                Vec2::new(r * 0.9, r * 0.28),
+                Pos2::new(center.x, center.y + r * 0.68),
+                Vec2::new(r * 1.18, r * 0.22),
             );
             painter.rect_filled(base, CornerRadius::same(2), color);
-            let stem = Rect::from_center_size(
-                Pos2::new(center.x, center.y + r * 0.14),
-                Vec2::new(r * 0.34, r * 0.56),
-            );
-            painter.rect_filled(stem, CornerRadius::same(1), color);
-            let flame = vec![
-                Pos2::new(center.x, center.y - r * 0.72),
-                Pos2::new(center.x + r * 0.42, center.y - r * 0.14),
-                Pos2::new(center.x, center.y - r * 0.04),
-                Pos2::new(center.x - r * 0.42, center.y - r * 0.14),
-            ];
-            painter.add(Shape::convex_polygon(flame, color, Stroke::NONE));
         }
         IconKind::Play => {
             // Chess pawn silhouette
@@ -259,6 +261,78 @@ pub fn hairline_divider(ui: &mut egui::Ui) {
         ],
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn feature_tile(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    title: &str,
+    subtitle: &str,
+    value: &mut bool,
+    hover_text: &str,
+    pal: &UiPalette,
+    size: Vec2,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let mut changed = false;
+    if resp.clicked() {
+        *value = !*value;
+        changed = true;
+    }
+
+    let how_on = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("tile"), *value);
+    let fill = if *value {
+        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 34)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+    } else {
+        pal.card_bg
+    };
+    let border = if *value {
+        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 145)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(11), fill);
+    p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let icon_col = if *value { pal.accent_light } else { pal.muted };
+    draw_icon(
+        p,
+        Pos2::new(rect.left() + 18.0, rect.top() + 17.0),
+        14.0,
+        icon,
+        icon_col,
+    );
+
+    // Top-right glowing status dot
+    let dot_col = lerp_color(Color32::from_rgb(78, 82, 95), pal.accent_light, how_on);
+    p.circle_filled(Pos2::new(rect.right() - 12.0, rect.top() + 12.0), 3.8, dot_col);
+
+    p.text(
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 23.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        if *value { Color32::WHITE } else { pal.text },
+    );
+    p.text(
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 10.0),
+        egui::Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(10.0),
+        pal.muted,
+    );
+
+    if !hover_text.is_empty() {
+        resp.on_hover_text(hover_text);
+    }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -571,13 +645,23 @@ pub fn nav_tab_bar<T: Copy + PartialEq>(
             ui.painter().rect_filled(
                 slot,
                 CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 38),
             );
             ui.painter().rect_stroke(
                 slot,
                 CornerRadius::same(8),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 110),
+                ),
                 StrokeKind::Inside,
+            );
+            ui.painter().line_segment(
+                [
+                    Pos2::new(slot.center().x - 12.0, slot.bottom() - 2.0),
+                    Pos2::new(slot.center().x + 12.0, slot.bottom() - 2.0),
+                ],
+                Stroke::new(2.0, pal.accent_light),
             );
         } else if resp.hovered() {
             ui.painter().rect_filled(

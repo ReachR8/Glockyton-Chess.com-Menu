@@ -8,31 +8,36 @@ pub const DEFAULT_PREFS_PATH: &str = "preferences.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePreset {
-    Emerald,
-    Crimson,
-    Cyber,
-    RoyalGold,
-    Frost,
+    #[serde(alias = "Frost")]
+    Nord,
+    #[serde(alias = "Crimson")]
+    Dracula,
+    Catppuccin,
+    #[serde(alias = "Cyber")]
+    TokyoNight,
+    #[serde(alias = "RoyalGold")]
+    Gruvbox,
+    #[serde(alias = "Emerald")]
     Custom,
 }
 
 impl ThemePreset {
     pub const ALL: [ThemePreset; 6] = [
-        ThemePreset::Emerald,
-        ThemePreset::Crimson,
-        ThemePreset::Cyber,
-        ThemePreset::RoyalGold,
-        ThemePreset::Frost,
+        ThemePreset::Nord,
+        ThemePreset::Dracula,
+        ThemePreset::Catppuccin,
+        ThemePreset::TokyoNight,
+        ThemePreset::Gruvbox,
         ThemePreset::Custom,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemePreset::Emerald => "Emerald",
-            ThemePreset::Crimson => "Crimson",
-            ThemePreset::Cyber => "Cyber",
-            ThemePreset::RoyalGold => "Royal Gold",
-            ThemePreset::Frost => "Frost",
+            ThemePreset::Nord => "Nord",
+            ThemePreset::Dracula => "Dracula",
+            ThemePreset::Catppuccin => "Catppuccin",
+            ThemePreset::TokyoNight => "Tokyo Night",
+            ThemePreset::Gruvbox => "Gruvbox",
             ThemePreset::Custom => "Custom",
         }
     }
@@ -102,6 +107,7 @@ pub struct ThemePalette {
     pub secondary: Color32,
     pub highlight: Color32,
     pub accent: Color32,
+    pub bg_base: Color32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,10 +147,10 @@ impl Default for AppPreferences {
             move_ratings_enabled: true,
             show_eval_bar: true,
             show_multi_arrows: false,
-            theme_preset: ThemePreset::Crimson,
-            custom_primary: [235, 58, 62, 235],
-            custom_secondary: [251, 146, 60, 150],
-            custom_highlight: [235, 58, 62, 62],
+            theme_preset: ThemePreset::Nord,
+            custom_primary: [136, 192, 208, 232],
+            custom_secondary: [129, 161, 193, 155],
+            custom_highlight: [136, 192, 208, 60],
             arrow_shape: ArrowShape::Classic,
             highlight_style: HighlightStyle::FillAndBorder,
             effect_glow: true,
@@ -172,35 +178,40 @@ impl AppPreferences {
 
     pub fn active_palette(&self) -> ThemePalette {
         match self.theme_preset {
-            ThemePreset::Emerald => ThemePalette {
-                primary: Color32::from_rgba_unmultiplied(46, 204, 113, 228),
-                secondary: Color32::from_rgba_unmultiplied(56, 189, 248, 145),
-                highlight: Color32::from_rgba_unmultiplied(46, 204, 113, 55),
-                accent: Color32::from_rgb(180, 255, 210),
+            ThemePreset::Nord => ThemePalette {
+                primary: Color32::from_rgba_unmultiplied(136, 192, 208, 232),   // Nord8 Frost Cyan
+                secondary: Color32::from_rgba_unmultiplied(129, 161, 193, 155), // Nord9 Frost Blue
+                highlight: Color32::from_rgba_unmultiplied(136, 192, 208, 58),
+                accent: Color32::from_rgb(216, 222, 233),                       // Nord4 Snow Storm
+                bg_base: Color32::from_rgb(28, 33, 43),                         // Polar Night
             },
-            ThemePreset::Crimson => ThemePalette {
-                primary: Color32::from_rgba_unmultiplied(235, 58, 62, 235),
-                secondary: Color32::from_rgba_unmultiplied(251, 146, 60, 150),
-                highlight: Color32::from_rgba_unmultiplied(235, 58, 62, 62),
-                accent: Color32::from_rgb(254, 198, 198),
+            ThemePreset::Dracula => ThemePalette {
+                primary: Color32::from_rgba_unmultiplied(189, 147, 249, 232),   // Dracula Purple
+                secondary: Color32::from_rgba_unmultiplied(255, 121, 198, 155), // Dracula Pink
+                highlight: Color32::from_rgba_unmultiplied(189, 147, 249, 58),
+                accent: Color32::from_rgb(248, 248, 242),                       // Foreground
+                bg_base: Color32::from_rgb(24, 25, 36),                         // Dracula Dark
             },
-            ThemePreset::Cyber => ThemePalette {
-                primary: Color32::from_rgba_unmultiplied(6, 182, 212, 232),
-                secondary: Color32::from_rgba_unmultiplied(192, 132, 252, 150),
-                highlight: Color32::from_rgba_unmultiplied(6, 182, 212, 60),
-                accent: Color32::from_rgb(165, 243, 252),
+            ThemePreset::Catppuccin => ThemePalette {
+                primary: Color32::from_rgba_unmultiplied(203, 166, 247, 232),   // Mocha Mauve
+                secondary: Color32::from_rgba_unmultiplied(148, 226, 213, 155), // Mocha Teal
+                highlight: Color32::from_rgba_unmultiplied(203, 166, 247, 58),
+                accent: Color32::from_rgb(245, 224, 220),                       // Rosewater
+                bg_base: Color32::from_rgb(24, 24, 37),                         // Mocha Mantle
             },
-            ThemePreset::RoyalGold => ThemePalette {
-                primary: Color32::from_rgba_unmultiplied(245, 158, 11, 232),
-                secondary: Color32::from_rgba_unmultiplied(253, 224, 71, 145),
-                highlight: Color32::from_rgba_unmultiplied(245, 158, 11, 60),
-                accent: Color32::from_rgb(254, 240, 138),
+            ThemePreset::TokyoNight => ThemePalette {
+                primary: Color32::from_rgba_unmultiplied(122, 162, 247, 232),   // Tokyo Blue
+                secondary: Color32::from_rgba_unmultiplied(125, 207, 255, 155), // Tokyo Cyan
+                highlight: Color32::from_rgba_unmultiplied(122, 162, 247, 58),
+                accent: Color32::from_rgb(192, 202, 245),                       // Tokyo FG
+                bg_base: Color32::from_rgb(22, 22, 34),                         // Night Storm
             },
-            ThemePreset::Frost => ThemePalette {
-                primary: Color32::from_rgba_unmultiplied(226, 232, 240, 232),
-                secondary: Color32::from_rgba_unmultiplied(147, 197, 253, 150),
-                highlight: Color32::from_rgba_unmultiplied(186, 230, 253, 60),
-                accent: Color32::WHITE,
+            ThemePreset::Gruvbox => ThemePalette {
+                primary: Color32::from_rgba_unmultiplied(254, 128, 25, 232),    // Gruvbox Orange
+                secondary: Color32::from_rgba_unmultiplied(184, 187, 38, 155),  // Gruvbox Green
+                highlight: Color32::from_rgba_unmultiplied(250, 189, 47, 58),   // Gruvbox Yellow
+                accent: Color32::from_rgb(251, 241, 199),                       // Gruvbox Light
+                bg_base: Color32::from_rgb(29, 32, 33),                         // Gruvbox Hard Dark
             },
             ThemePreset::Custom => ThemePalette {
                 primary: Color32::from_rgba_unmultiplied(
@@ -222,6 +233,7 @@ impl AppPreferences {
                     self.custom_highlight[3],
                 ),
                 accent: Color32::WHITE,
+                bg_base: Color32::from_rgb(18, 20, 26),
             },
         }
     }
@@ -234,12 +246,12 @@ mod tests {
     #[test]
     fn test_preferences_roundtrip_and_presets() {
         let mut prefs = AppPreferences::default();
-        prefs.theme_preset = ThemePreset::Crimson;
+        prefs.theme_preset = ThemePreset::Dracula;
         prefs.arrow_shape = ArrowShape::Curved;
         prefs.highlight_style = HighlightStyle::CornerBrackets;
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: AppPreferences = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.theme_preset, ThemePreset::Crimson);
+        assert_eq!(parsed.theme_preset, ThemePreset::Dracula);
         assert_eq!(parsed.arrow_shape, ArrowShape::Curved);
         assert_eq!(parsed.highlight_style, HighlightStyle::CornerBrackets);
 

@@ -5,11 +5,16 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/vault_assets.rs"));
 }
 
+#[inline(never)]
 fn reconstruct_master_key() -> [u8; 32] {
     let mut key = [0u8; 32];
+    let ka = std::hint::black_box(generated::VAULT_KEY_A);
+    let ma = std::hint::black_box(generated::VAULT_MASK_A);
+    let kb = std::hint::black_box(generated::VAULT_KEY_B);
+    let mb = std::hint::black_box(generated::VAULT_MASK_B);
     for i in 0..16 {
-        key[i] = generated::VAULT_KEY_A[i] ^ generated::VAULT_MASK_A[i];
-        key[i + 16] = generated::VAULT_KEY_B[i] ^ generated::VAULT_MASK_B[i];
+        key[i] = std::hint::black_box(ka[i]) ^ std::hint::black_box(ma[i]);
+        key[i + 16] = std::hint::black_box(kb[i]) ^ std::hint::black_box(mb[i]);
     }
     key
 }

@@ -36,22 +36,29 @@ const URL_BOOK_ENC: [u8; 41] = [
     166, 207, 163, 145, 50, 52, 86, 163, 222, 166, 158, 78, 44, 4, 232, 199, 246, 156, 76, 39, 6,
 ];
 
+#[inline(never)]
 fn decode_url(enc: &[u8], key_byte: u8) -> String {
+    let kb = std::hint::black_box(key_byte);
     let mut bytes: Vec<u8> = enc
         .iter()
         .enumerate()
-        .map(|(i, b)| b ^ key_byte.wrapping_add((i as u8).wrapping_mul(37)))
+        .map(|(i, b)| std::hint::black_box(*b) ^ kb.wrapping_add((i as u8).wrapping_mul(37)))
         .collect();
     let s = String::from_utf8(bytes.clone()).unwrap_or_default();
     bytes.zeroize();
     s
 }
 
+#[inline(never)]
 fn reconstruct_verifying_key() -> Result<VerifyingKey, LicenseError> {
     let mut pk = [0u8; 32];
+    let da = std::hint::black_box(PK_DATA_A);
+    let ma = std::hint::black_box(PK_MASK_A);
+    let db = std::hint::black_box(PK_DATA_B);
+    let mb = std::hint::black_box(PK_MASK_B);
     for i in 0..16 {
-        pk[i] = PK_DATA_A[i] ^ PK_MASK_A[i];
-        pk[i + 16] = PK_DATA_B[i] ^ PK_MASK_B[i];
+        pk[i] = std::hint::black_box(da[i]) ^ std::hint::black_box(ma[i]);
+        pk[i + 16] = std::hint::black_box(db[i]) ^ std::hint::black_box(mb[i]);
     }
 
     let mut hasher = Sha256::new();
@@ -100,11 +107,13 @@ static CODE_BASELINE: OnceLock<[u8; 32]> = OnceLock::new();
 static LAST_TOOL_SCAN_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(windows, not(debug_assertions)))]
+#[inline(never)]
 fn decode_tool_name(enc: &[u8]) -> String {
+    let kb = std::hint::black_box(0x6Du8);
     let mut bytes: Vec<u8> = enc
         .iter()
         .enumerate()
-        .map(|(i, b)| b ^ 0x6Du8.wrapping_add((i as u8).wrapping_mul(19)))
+        .map(|(i, b)| std::hint::black_box(*b) ^ kb.wrapping_add((i as u8).wrapping_mul(19)))
         .collect();
     let s = String::from_utf8(bytes.clone()).unwrap_or_default();
     bytes.zeroize();

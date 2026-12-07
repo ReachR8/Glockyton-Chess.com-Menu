@@ -1,6 +1,6 @@
 use crate::analyzer::{MoveAnalyzer, infer_uci_move, parse_board};
-use crate::engine::{EvalScore, MIN_ELO, StockfishEngine};
-use crate::license::{self, LicenseError, LicenseSession};
+use crate::engine::{self, EvalScore, MIN_ELO, StockfishEngine};
+use crate::license::{self, LicenseError, LicenseSession, SavedSession};
 use crate::openings::{
     self, OPENING_NONE_ID, OpeningPrefs, OpeningSide, RuntimeOpening, engine_best_opening,
 };
@@ -29,7 +29,7 @@ const MIN_MOVETIME_MS: u16 = 15;
 const LICENSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(180);
 
 struct LicenseCheckResult {
-    raw_key: String,
+    saved_session: Option<SavedSession>,
     is_heartbeat: bool,
     result: Result<LicenseSession, LicenseError>,
     paid_openings: Option<Vec<RuntimeOpening>>,
@@ -88,11 +88,14 @@ pub struct ChessCoachApp {
     overlay_state: Arc<Mutex<OverlayState>>,
     license_session: Option<LicenseSession>,
     license_shared: Arc<Mutex<Option<LicenseSession>>>,
-    active_raw_key: Option<String>,
-    license_key_input: String,
+    saved_session: Option<SavedSession>,
+    username_input: String,
+    password_input: String,
     license_status: String,
     license_checking: bool,
     license_rx: Option<mpsc::Receiver<LicenseCheckResult>>,
+    stockfish_downloading: bool,
+    stockfish_rx: Option<mpsc::Receiver<Result<(), String>>>,
     last_heartbeat_at: Option<Instant>,
     heartbeat_failures: u8,
     max_elo_shared: Arc<AtomicU16>,
@@ -121,36 +124,43 @@ impl Default for ChessCoachApp {
             allow_openings: false,
             openings: paid_openings.clone(),
         }));
-        let saved_key = license::load_saved_key();
-        let (license_key_input, license_status, license_checking, license_rx) =
-            if let Some(ref key) = saved_key {
+        let saved = license::load_saved_session();
+        let (username_input, license_status, license_checking, license_rx) =
+            if let Some(ref s) = saved {
                 let (tx, rx) = mpsc::channel();
-                let key_clone = key.clone();
+                let s_clone = s.clone();
                 thread::spawn(move || {
-                    let result = license::verify_license_online(&key_clone, None);
+                    let result = license::refresh_session_online(
+                        &s_clone.username,
+                        &s_clone.session_token,
+                        &s_clone.session_id,
+                    );
                     let paid_openings = match &result {
-                        Ok(sess) if sess.tier != "lite_1d" => {
-                            license::fetch_paid_openings_online(&key_clone, &sess.session_id).ok()
-                        }
+                        Ok(sess) if sess.tier != "lite_1d" => license::fetch_paid_openings_online(
+                            &s_clone.username,
+                            &s_clone.session_token,
+                            &sess.session_id,
+                        )
+                        .ok(),
                         _ => None,
                     };
                     let _ = tx.send(LicenseCheckResult {
-                        raw_key: key_clone,
+                        saved_session: Some(s_clone),
                         is_heartbeat: false,
                         result,
                         paid_openings,
                     });
                 });
                 (
-                    key.clone(),
-                    "Verifying saved license key...".to_string(),
+                    s.username.clone(),
+                    "Signing into saved session...".to_string(),
                     true,
                     Some(rx),
                 )
             } else {
                 (
                     String::new(),
-                    "Enter your 16-digit key from glockyton.cc".to_string(),
+                    "Sign in with your glockyton.cc account".to_string(),
                     false,
                     None,
                 )
@@ -186,11 +196,14 @@ impl Default for ChessCoachApp {
             })),
             license_session: None,
             license_shared: Arc::new(Mutex::new(None)),
-            active_raw_key: None,
-            license_key_input,
+            saved_session: None,
+            username_input,
+            password_input: String::new(),
             license_status,
             license_checking,
             license_rx,
+            stockfish_downloading: false,
+            stockfish_rx: None,
             last_heartbeat_at: None,
             heartbeat_failures: 0,
             max_elo_shared: Arc::new(AtomicU16::new(1600)),
@@ -200,44 +213,100 @@ impl Default for ChessCoachApp {
 }
 
 impl ChessCoachApp {
-    fn begin_license_check(
-        &mut self,
-        ctx: &egui::Context,
-        raw_key: String,
-        is_heartbeat: bool,
-        need_book: bool,
-    ) {
+    fn begin_account_login(&mut self, ctx: &egui::Context, username: String, password: String) {
         if self.license_checking {
             return;
         }
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
-        let sid = if is_heartbeat {
-            self.license_session
-                .as_ref()
-                .map(|s| s.session_id.clone())
-        } else {
-            None
-        };
         self.license_checking = true;
-        if !is_heartbeat {
-            self.license_status = "Verifying license key...".to_string();
-        }
+        self.license_status = "Signing in...".to_string();
         self.license_rx = Some(rx);
         thread::spawn(move || {
-            let result = license::verify_license_online(&raw_key, sid.as_deref());
+            let login_res = license::login_account_online(&username, &password);
+            let (result, saved_session, paid_openings) = match login_res {
+                Ok((sess, token)) => {
+                    let saved = SavedSession {
+                        username: sess.username.clone(),
+                        session_token: token.clone(),
+                        session_id: sess.session_id.clone(),
+                    };
+                    let book = if sess.tier != "lite_1d" {
+                        license::fetch_paid_openings_online(
+                            &saved.username,
+                            &saved.session_token,
+                            &saved.session_id,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    (Ok(sess), Some(saved), book)
+                }
+                Err(e) => (Err(e), None, None),
+            };
+            let _ = tx.send(LicenseCheckResult {
+                saved_session,
+                is_heartbeat: false,
+                result,
+                paid_openings,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn begin_session_refresh(&mut self, ctx: &egui::Context, need_book: bool) {
+        if self.license_checking {
+            return;
+        }
+        let Some(saved) = self.saved_session.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.license_checking = true;
+        self.license_rx = Some(rx);
+        thread::spawn(move || {
+            let result = license::refresh_session_online(
+                &saved.username,
+                &saved.session_token,
+                &saved.session_id,
+            );
             let paid_openings = match &result {
                 Ok(sess) if sess.tier != "lite_1d" && need_book => {
-                    license::fetch_paid_openings_online(&raw_key, &sess.session_id).ok()
+                    license::fetch_paid_openings_online(
+                        &saved.username,
+                        &saved.session_token,
+                        &saved.session_id,
+                    )
+                    .ok()
                 }
                 _ => None,
             };
             let _ = tx.send(LicenseCheckResult {
-                raw_key,
-                is_heartbeat,
+                saved_session: Some(saved),
+                is_heartbeat: true,
                 result,
                 paid_openings,
             });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn ensure_stockfish_async(&mut self, ctx: &egui::Context) {
+        if self.stockfish_downloading || engine::stockfish_exists() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.stockfish_downloading = true;
+        self.stockfish_rx = Some(rx);
+        if let Ok(mut st) = self.overlay_state.lock() {
+            st.status = "Downloading Stockfish engine (first run)...".to_string();
+        }
+        thread::spawn(move || {
+            let res = engine::ensure_stockfish_installed().map(|_| ());
+            let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
     }
@@ -290,17 +359,18 @@ impl ChessCoachApp {
             *guard = None;
         }
         self.license_session = None;
-        self.active_raw_key = None;
+        self.saved_session = None;
+        self.password_input.clear();
         self.last_heartbeat_at = None;
         self.heartbeat_failures = 0;
         self.license_status = reason;
         if clear_saved {
-            license::clear_saved_key();
+            license::clear_saved_session();
         }
     }
 
     fn start_watching(&mut self, ctx: &egui::Context) {
-        if self.watching {
+        if self.watching || self.stockfish_downloading {
             return;
         }
         let Some(ref session) = self.license_session else {
@@ -989,7 +1059,10 @@ impl eframe::App for ChessCoachApp {
                     self.license_checking = false;
                     match outcome.result {
                         Ok(session) => {
-                            let _ = license::save_key(&outcome.raw_key);
+                            if let Some(ref saved) = outcome.saved_session {
+                                let _ = license::save_session(saved);
+                                self.saved_session = Some(saved.clone());
+                            }
                             if let Some(book) = outcome.paid_openings {
                                 self.paid_openings = book;
                             }
@@ -998,11 +1071,12 @@ impl eframe::App for ChessCoachApp {
                             if let Ok(mut guard) = self.license_shared.lock() {
                                 *guard = Some(session.clone());
                             }
-                            self.active_raw_key = Some(outcome.raw_key);
+                            self.password_input.clear();
                             self.license_session = Some(session);
                             self.last_heartbeat_at = Some(Instant::now());
                             self.heartbeat_failures = 0;
                             self.license_status.clear();
+                            self.ensure_stockfish_async(&ctx);
                         }
                         Err(LicenseError::Rejected(msg)) => {
                             self.lock_session(msg, true);
@@ -1037,6 +1111,30 @@ impl eframe::App for ChessCoachApp {
             }
         }
 
+        if let Some(rx) = self.stockfish_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.stockfish_downloading = false;
+                    if let Ok(mut st) = self.overlay_state.lock() {
+                        st.status = "Stockfish ready".to_string();
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.stockfish_downloading = false;
+                    if let Ok(mut st) = self.overlay_state.lock() {
+                        st.status = err;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.stockfish_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.stockfish_downloading = false;
+                }
+            }
+        }
+
         if license::is_debugger_attached() {
             if self.license_session.is_some() {
                 self.lock_session("Security violation detected.".to_string(), false);
@@ -1044,18 +1142,14 @@ impl eframe::App for ChessCoachApp {
         } else if let Some(ref session) = self.license_session {
             if session.is_locally_expired() {
                 let clear = session.expires_at.is_some_and(|e| session.effective_now() >= e);
-                self.lock_session("Session expired. Re-verifying required.".to_string(), clear);
+                self.lock_session("Session expired. Sign in again.".to_string(), clear);
             } else if !self.license_checking
                 && self
                     .last_heartbeat_at
                     .is_some_and(|t| t.elapsed() >= LICENSE_HEARTBEAT_INTERVAL)
             {
-                if let Some(ref key) = self.active_raw_key {
-                    let key_clone = key.clone();
-                    let need_book =
-                        session.tier != "lite_1d" && self.paid_openings.len() <= 1;
-                    self.begin_license_check(&ctx, key_clone, true, need_book);
-                }
+                let need_book = session.tier != "lite_1d" && self.paid_openings.len() <= 1;
+                self.begin_session_refresh(&ctx, need_book);
             }
         }
 
@@ -1113,7 +1207,7 @@ impl eframe::App for ChessCoachApp {
                         });
                     });
 
-                let spacer = (ui.available_height() - 185.0).max(8.0);
+                let spacer = (ui.available_height() - 220.0).max(8.0);
                 ui.add_space(spacer);
 
                 egui::Frame::NONE
@@ -1123,32 +1217,40 @@ impl eframe::App for ChessCoachApp {
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new("License Activation")
+                            egui::RichText::new("Account Sign In")
                                 .size(13.5)
                                 .strong()
                                 .color(Color32::from_rgb(242, 245, 250)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         ui.label(
-                            egui::RichText::new("Enter your 16-digit key from glockyton.cc")
-                                .size(11.5)
+                            egui::RichText::new("Register & activate your key at glockyton.cc")
+                                .size(11.0)
                                 .color(Color32::from_rgb(165, 175, 190)),
                         );
                         ui.add_space(6.0);
-                        let resp = ui.add_enabled(
+                        ui.add_enabled(
                             !self.license_checking,
-                            egui::TextEdit::singleline(&mut self.license_key_input)
-                                .hint_text("1234-5678-9012-3456")
+                            egui::TextEdit::singleline(&mut self.username_input)
+                                .hint_text("Username")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(5.0);
+                        let pw_resp = ui.add_enabled(
+                            !self.license_checking,
+                            egui::TextEdit::singleline(&mut self.password_input)
+                                .password(true)
+                                .hint_text("Password")
                                 .desired_width(f32::INFINITY),
                         );
                         let enter_pressed =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                         ui.add_space(8.0);
                         let btn_text = if self.license_checking {
-                            "Verifying..."
+                            "Signing In..."
                         } else {
-                            "Activate Key"
+                            "Sign In"
                         };
                         let activate_btn = egui::Button::new(
                             egui::RichText::new(btn_text)
@@ -1164,8 +1266,9 @@ impl eframe::App for ChessCoachApp {
                             || enter_pressed)
                             && !self.license_checking
                         {
-                            let raw = self.license_key_input.trim().to_string();
-                            self.begin_license_check(&ctx, raw, false, true);
+                            let u = self.username_input.trim().to_string();
+                            let p = self.password_input.clone();
+                            self.begin_account_login(&ctx, u, p);
                         }
 
                         if !self.license_status.is_empty() {
@@ -1195,8 +1298,8 @@ impl eframe::App for ChessCoachApp {
                                 .color(Color32::from_rgb(242, 245, 250)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Key").on_hover_text("Switch license key").clicked() {
-                                self.lock_session("Enter a 16-digit key.".to_string(), true);
+                            if ui.small_button("Sign Out").on_hover_text("Sign out of account").clicked() {
+                                self.lock_session("Signed out.".to_string(), true);
                             }
                             let (status_tag, tag_color) = if self.watching {
                                 ("LIVE", Color32::from_rgb(72, 219, 132))
@@ -1219,7 +1322,8 @@ impl eframe::App for ChessCoachApp {
                         };
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} · {}",
+                                "{} · {} · {}",
+                                session.username,
                                 session.tier_label,
                                 session.remaining_label()
                             ))

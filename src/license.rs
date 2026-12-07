@@ -8,7 +8,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-pub const DEFAULT_LICENSE_PATH: &str = "license.json";
+pub const DEFAULT_SESSION_PATH: &str = "session.json";
 
 const PK_MASK_A: [u8; 16] = [139, 202, 164, 190, 237, 143, 183, 71, 106, 246, 235, 198, 235, 201, 59, 220];
 const PK_DATA_A: [u8; 16] = [94, 77, 241, 157, 23, 11, 133, 119, 222, 49, 148, 124, 37, 224, 212, 16];
@@ -19,10 +19,13 @@ const PK_COMMIT: [u8; 32] = [
     236, 3, 38, 95, 122, 61, 145, 125, 168, 76, 79, 198,
 ];
 
-const URL_VERIFY_ENC: [u8; 42] = [
+const URL_LOGIN_ENC: [u8; 38] = [
     50, 11, 208, 185, 157, 41, 23, 114, 229, 203, 163, 146, 125, 66, 20, 234, 196, 225, 151, 122,
-    17, 2, 248, 196, 253, 129, 45, 110, 10, 226, 211, 176, 148, 108, 33, 70, 248, 214, 170, 148,
-    68, 62,
+    17, 2, 248, 196, 253, 129, 45, 110, 7, 254, 196, 189, 213, 115, 43, 14, 231, 221,
+];
+const URL_REFRESH_ENC: [u8; 40] = [
+    27, 236, 201, 146, 116, 22, 126, 89, 252, 172, 138, 105, 68, 45, 13, 241, 173, 198, 110, 81,
+    120, 29, 209, 175, 196, 102, 4, 117, 30, 209, 189, 134, 60, 74, 56, 228, 213, 169, 130, 126,
 ];
 const URL_BOOK_ENC: [u8; 41] = [
     205, 190, 155, 100, 74, 100, 172, 135, 170, 158, 120, 95, 10, 255, 223, 191, 155, 52, 92, 7,
@@ -98,6 +101,7 @@ pub fn is_debugger_attached() -> bool {
 
 #[derive(Debug, Clone)]
 pub struct LicenseSession {
+    pub username: String,
     pub tier: String,
     pub tier_label: String,
     pub max_elo: u16,
@@ -132,7 +136,7 @@ impl LicenseSession {
         }
         let now = self.effective_now();
         if self.expires_at.is_some_and(|exp| now >= exp) {
-            return Err("This license key has expired.".to_string());
+            return Err("Your subscription has expired.".to_string());
         }
         if now >= self.lease_expires_at {
             return Err("Session lease expired. Reconnecting required.".to_string());
@@ -185,13 +189,15 @@ impl LicenseError {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedLicense {
-    key: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub username: String,
+    pub session_token: String,
+    pub session_id: String,
 }
 
 #[derive(Deserialize)]
-struct ServerVerifyResponse {
+struct ServerAuthResponse {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
@@ -199,10 +205,13 @@ struct ServerVerifyResponse {
     payload: Option<String>,
     #[serde(default)]
     signature: Option<String>,
+    #[serde(default)]
+    session_token: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SignedPayload {
+    username: String,
     tier: String,
     tier_label: String,
     max_elo: u16,
@@ -224,49 +233,28 @@ struct SignedBookPayload {
     openings: Vec<RuntimeOpening>,
 }
 
-pub fn normalize_key(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
-        .collect();
-    if clean.len() != 16 || !clean.bytes().all(|b| b.is_ascii_digit()) {
+pub fn load_saved_session() -> Option<SavedSession> {
+    let path = resolve_writable_path(DEFAULT_SESSION_PATH);
+    let content = fs::read_to_string(path).ok()?;
+    let saved: SavedSession = serde_json::from_str(&content).ok()?;
+    if saved.username.trim().is_empty()
+        || saved.session_token.trim().is_empty()
+        || saved.session_id.trim().is_empty()
+    {
         return None;
     }
-    Some(clean)
+    Some(saved)
 }
 
-pub fn format_key_dashed(digits16: &str) -> String {
-    if digits16.len() != 16 {
-        return digits16.to_string();
-    }
-    format!(
-        "{}-{}-{}-{}",
-        &digits16[0..4],
-        &digits16[4..8],
-        &digits16[8..12],
-        &digits16[12..16]
-    )
+pub fn save_session(saved: &SavedSession) -> Result<(), String> {
+    let path = resolve_writable_path(DEFAULT_SESSION_PATH);
+    let json = serde_json::to_string_pretty(saved)
+        .map_err(|e| format!("Serialize session failed: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("Failed to save session.json: {e}"))
 }
 
-pub fn load_saved_key() -> Option<String> {
-    let path = resolve_writable_path(DEFAULT_LICENSE_PATH);
-    let content = fs::read_to_string(path).ok()?;
-    let saved: SavedLicense = serde_json::from_str(&content).ok()?;
-    normalize_key(&saved.key).map(|d| format_key_dashed(&d))
-}
-
-pub fn save_key(raw_key: &str) -> Result<(), String> {
-    let digits = normalize_key(raw_key).ok_or_else(|| "Key must be 16 digits.".to_string())?;
-    let path = resolve_writable_path(DEFAULT_LICENSE_PATH);
-    let json = serde_json::to_string_pretty(&SavedLicense {
-        key: format_key_dashed(&digits),
-    })
-    .map_err(|e| format!("Serialize key failed: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("Failed to save license.json: {e}"))
-}
-
-pub fn clear_saved_key() {
-    let path = resolve_writable_path(DEFAULT_LICENSE_PATH);
+pub fn clear_saved_session() {
+    let path = resolve_writable_path(DEFAULT_SESSION_PATH);
     let _ = fs::remove_file(path);
 }
 
@@ -306,15 +294,7 @@ fn read_c_drive_serial() -> Option<u32> {
 
     let mut serial = 0u32;
     let ok = unsafe {
-        GetVolumeInformationW(
-            w!("C:\\"),
-            None,
-            Some(&mut serial),
-            None,
-            None,
-            None,
-        )
-        .is_ok()
+        GetVolumeInformationW(w!("C:\\"), None, Some(&mut serial), None, None, None).is_ok()
     };
     if ok && serial != 0 { Some(serial) } else { None }
 }
@@ -347,13 +327,18 @@ pub fn compute_hwid() -> String {
         ) {
             parts.push(hw);
         }
-        if let Some(board) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct") {
+        if let Some(board) =
+            read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardProduct")
+        {
             parts.push(board);
         }
-        if let Some(vendor) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSVendor") {
+        if let Some(vendor) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSVendor")
+        {
             parts.push(vendor);
         }
-        if let Some(sys) = read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName") {
+        if let Some(sys) =
+            read_hklm_reg_sz(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName")
+        {
             parts.push(sys);
         }
         if let Some(serial) = read_c_drive_serial() {
@@ -415,24 +400,25 @@ fn verify_payload_with_key(
     verify_ed25519_sig(payload_str, signature_hex, verifying_key)?;
 
     let payload: SignedPayload = serde_json::from_str(payload_str)
-        .map_err(|_| LicenseError::Rejected("Invalid signed license payload.".into()))?;
+        .map_err(|_| LicenseError::Rejected("Invalid signed auth payload.".into()))?;
 
     if payload.hwid != expected_hwid {
-        return Err(LicenseError::Rejected("Device mismatch in license response.".into()));
+        return Err(LicenseError::Rejected("Device mismatch in auth response.".into()));
     }
     if payload.nonce != expected_nonce {
-        return Err(LicenseError::Rejected("Nonce mismatch in license response.".into()));
+        return Err(LicenseError::Rejected("Nonce mismatch in auth response.".into()));
     }
     if payload.lease_expires_at <= payload.server_time {
         return Err(LicenseError::Rejected("Server lease invalid.".into()));
     }
     if let Some(exp) = payload.expires_at {
         if exp <= payload.server_time {
-            return Err(LicenseError::Rejected("This license key has expired.".into()));
+            return Err(LicenseError::Rejected("Your subscription has expired.".into()));
         }
     }
 
     Ok(LicenseSession {
+        username: payload.username,
         tier: payload.tier,
         tier_label: payload.tier_label,
         max_elo: payload.max_elo.clamp(MIN_ELO, MAX_ELO),
@@ -458,25 +444,27 @@ fn build_direct_agent() -> ureq::Agent {
         .new_agent()
 }
 
-pub fn verify_license_online(
-    raw_key: &str,
-    session_id: Option<&str>,
-) -> Result<LicenseSession, LicenseError> {
+pub fn login_account_online(
+    username: &str,
+    password: &str,
+) -> Result<(LicenseSession, String), LicenseError> {
     if is_debugger_attached() {
         return Err(LicenseError::Rejected("Debugger detected.".into()));
     }
-    let digits = normalize_key(raw_key)
-        .ok_or_else(|| LicenseError::Rejected("Enter a valid 16-digit key.".into()))?;
+    let uname = username.trim();
+    if uname.is_empty() || password.is_empty() {
+        return Err(LicenseError::Rejected("Enter your username and password.".into()));
+    }
     let hwid = compute_hwid();
     let nonce = generate_nonce()?;
     let verifying_key = reconstruct_verifying_key()?;
-    let mut url = decode_url(&URL_VERIFY_ENC, 0x5A);
+    let mut url = decode_url(&URL_LOGIN_ENC, 0x5A);
 
     let req_body = serde_json::json!({
-        "key": digits,
+        "username": uname,
+        "password": password,
         "hwid": hwid,
         "nonce": nonce,
-        "session_id": session_id,
         "app_version": env!("CARGO_PKG_VERSION"),
     })
     .to_string();
@@ -495,14 +483,77 @@ pub fn verify_license_online(
         .body_mut()
         .read_to_string()
         .map_err(|e| LicenseError::Network(format!("Failed reading server response: {e}")))?;
-    let parsed: ServerVerifyResponse = serde_json::from_str(&body_text)
+    let parsed: ServerAuthResponse = serde_json::from_str(&body_text)
         .map_err(|e| LicenseError::Network(format!("Invalid server response: {e}")))?;
 
     if !parsed.ok || status >= 400 {
         let msg = parsed
             .error
-            .unwrap_or_else(|| format!("License check failed (HTTP {status})."));
-        if status == 400 || status == 403 || status == 404 {
+            .unwrap_or_else(|| format!("Sign in failed (HTTP {status})."));
+        if status == 400 || status == 401 || status == 403 || status == 404 {
+            return Err(LicenseError::Rejected(msg));
+        }
+        return Err(LicenseError::Network(msg));
+    }
+
+    let payload_str = parsed
+        .payload
+        .ok_or_else(|| LicenseError::Rejected("Missing signed payload.".into()))?;
+    let sig_hex = parsed
+        .signature
+        .ok_or_else(|| LicenseError::Rejected("Missing server signature.".into()))?;
+    let session_token = parsed
+        .session_token
+        .ok_or_else(|| LicenseError::Rejected("Missing session token.".into()))?;
+
+    let session = verify_payload_with_key(&payload_str, &sig_hex, &hwid, &nonce, &verifying_key)?;
+    Ok((session, session_token))
+}
+
+pub fn refresh_session_online(
+    username: &str,
+    session_token: &str,
+    session_id: &str,
+) -> Result<LicenseSession, LicenseError> {
+    if is_debugger_attached() {
+        return Err(LicenseError::Rejected("Debugger detected.".into()));
+    }
+    let hwid = compute_hwid();
+    let nonce = generate_nonce()?;
+    let verifying_key = reconstruct_verifying_key()?;
+    let mut url = decode_url(&URL_REFRESH_ENC, 0x73);
+
+    let req_body = serde_json::json!({
+        "username": username.trim(),
+        "session_token": session_token.trim(),
+        "session_id": session_id.trim(),
+        "hwid": hwid,
+        "nonce": nonce,
+    })
+    .to_string();
+
+    let agent = build_direct_agent();
+    let resp_res = agent
+        .post(&url)
+        .header("User-Agent", "GlockytonExternal/1.0")
+        .header("Content-Type", "application/json")
+        .send(req_body);
+    url.zeroize();
+
+    let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let body_text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| LicenseError::Network(format!("Failed reading server response: {e}")))?;
+    let parsed: ServerAuthResponse = serde_json::from_str(&body_text)
+        .map_err(|e| LicenseError::Network(format!("Invalid server response: {e}")))?;
+
+    if !parsed.ok || status >= 400 {
+        let msg = parsed
+            .error
+            .unwrap_or_else(|| format!("Session refresh failed (HTTP {status})."));
+        if status == 400 || status == 401 || status == 403 || status == 404 {
             return Err(LicenseError::Rejected(msg));
         }
         return Err(LicenseError::Network(msg));
@@ -519,24 +570,24 @@ pub fn verify_license_online(
 }
 
 pub fn fetch_paid_openings_online(
-    raw_key: &str,
+    username: &str,
+    session_token: &str,
     session_id: &str,
 ) -> Result<Vec<RuntimeOpening>, LicenseError> {
     if is_debugger_attached() {
         return Err(LicenseError::Rejected("Debugger detected.".into()));
     }
-    let digits = normalize_key(raw_key)
-        .ok_or_else(|| LicenseError::Rejected("Enter a valid 16-digit key.".into()))?;
     let hwid = compute_hwid();
     let nonce = generate_nonce()?;
     let verifying_key = reconstruct_verifying_key()?;
     let mut url = decode_url(&URL_BOOK_ENC, 0xA5);
 
     let req_body = serde_json::json!({
-        "key": digits,
+        "username": username.trim(),
+        "session_token": session_token.trim(),
+        "session_id": session_id.trim(),
         "hwid": hwid,
         "nonce": nonce,
-        "session_id": session_id,
     })
     .to_string();
 
@@ -554,14 +605,14 @@ pub fn fetch_paid_openings_online(
         .body_mut()
         .read_to_string()
         .map_err(|e| LicenseError::Network(format!("Failed reading book response: {e}")))?;
-    let parsed: ServerVerifyResponse = serde_json::from_str(&body_text)
+    let parsed: ServerAuthResponse = serde_json::from_str(&body_text)
         .map_err(|e| LicenseError::Network(format!("Invalid book response: {e}")))?;
 
     if !parsed.ok || status >= 400 {
         let msg = parsed
             .error
             .unwrap_or_else(|| format!("Opening book fetch failed (HTTP {status})."));
-        if status == 400 || status == 403 || status == 404 {
+        if status == 400 || status == 401 || status == 403 || status == 404 {
             return Err(LicenseError::Rejected(msg));
         }
         return Err(LicenseError::Network(msg));
@@ -593,29 +644,15 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
-    fn test_normalize_and_format_key() {
-        assert_eq!(
-            normalize_key("1234-5678-9012-3456"),
-            Some("1234567890123456".to_string())
-        );
-        assert_eq!(
-            normalize_key(" 1234 5678 9012 3456 "),
-            Some("1234567890123456".to_string())
-        );
-        assert_eq!(normalize_key("1234-5678-9012-345A"), None);
-        assert_eq!(normalize_key("1234"), None);
-        assert_eq!(
-            format_key_dashed("1234567890123456"),
-            "1234-5678-9012-3456"
-        );
-    }
-
-    #[test]
     fn test_obfuscated_key_and_urls_decode() {
         assert!(reconstruct_verifying_key().is_ok());
         assert_eq!(
-            decode_url(&URL_VERIFY_ENC, 0x5A),
-            "https://glockyton.cc/api/v1/license/verify"
+            decode_url(&URL_LOGIN_ENC, 0x5A),
+            "https://glockyton.cc/api/v1/auth/login"
+        );
+        assert_eq!(
+            decode_url(&URL_REFRESH_ENC, 0x73),
+            "https://glockyton.cc/api/v1/auth/refresh"
         );
         assert_eq!(
             decode_url(&URL_BOOK_ENC, 0xA5),
@@ -631,6 +668,7 @@ mod tests {
         let hwid = "a".repeat(64);
         let nonce = "0123456789abcdef0123456789abcdef";
         let payload = serde_json::json!({
+            "username": "testuser",
             "tier": "lite_1d",
             "tier_label": "1-Day Lite",
             "max_elo": 1600,
@@ -648,6 +686,7 @@ mod tests {
         let sig_hex = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
         let session =
             verify_payload_with_key(&payload, &sig_hex, &hwid, nonce, &vk).expect("valid");
+        assert_eq!(session.username, "testuser");
         assert_eq!(session.tier, "lite_1d");
         assert_eq!(session.max_elo, 1600);
         assert_eq!(session.max_movetime_ms, 1000);

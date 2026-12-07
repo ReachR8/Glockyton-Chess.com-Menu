@@ -1,14 +1,88 @@
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 pub const DEFAULT_STOCKFISH_PATH: &str = "./assets/stockfish/stockfish.exe";
+const STOCKFISH_RELEASE_URL: &str =
+    "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-windows-x86-64-universal.zip";
 pub const MIN_ELO: u16 = 1320;
 pub const MAX_ELO: u16 = 3190;
+
+pub fn stockfish_exists() -> bool {
+    crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH).is_file()
+}
+
+pub fn ensure_stockfish_installed() -> Result<PathBuf, String> {
+    let existing = crate::vision::resolve_asset_path(DEFAULT_STOCKFISH_PATH);
+    if existing.is_file() {
+        return Ok(existing);
+    }
+
+    let dest = crate::vision::resolve_writable_path(DEFAULT_STOCKFISH_PATH);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating stockfish folder: {e}"))?;
+    }
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .proxy(None)
+        .build()
+        .new_agent();
+
+    let mut resp = agent
+        .get(STOCKFISH_RELEASE_URL)
+        .header("User-Agent", "GlockytonExternal/1.0")
+        .call()
+        .map_err(|e| format!("Stockfish download failed: {e}"))?;
+
+    let mut zip_bytes = Vec::with_capacity(48 * 1024 * 1024);
+    resp.body_mut()
+        .as_reader()
+        .take(150 * 1024 * 1024)
+        .read_to_end(&mut zip_bytes)
+        .map_err(|e| format!("Failed reading Stockfish archive: {e}"))?;
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("Invalid Stockfish archive: {e}"))?;
+
+    let tmp_dest = dest.with_extension("exe.tmp");
+    let mut extracted = false;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Archive read error: {e}"))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let name = entry.name().to_ascii_lowercase();
+        if name.ends_with(".exe") {
+            let mut out = fs::File::create(&tmp_dest)
+                .map_err(|e| format!("Failed creating stockfish.exe: {e}"))?;
+            io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Failed extracting stockfish.exe: {e}"))?;
+            out.flush()
+                .map_err(|e| format!("Failed flushing stockfish.exe: {e}"))?;
+            extracted = true;
+            break;
+        }
+    }
+
+    if !extracted {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err("Stockfish executable not found in release archive.".to_string());
+    }
+
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(&tmp_dest, &dest).map_err(|e| format!("Failed installing stockfish.exe: {e}"))?;
+    Ok(dest)
+}
 
 /// Evaluation score reported by Stockfish in UCI `info` lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

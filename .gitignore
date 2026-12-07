@@ -3,4 +3,5 @@
 assets/stockfish/
 config.json
 license.json
+session.json
 opening_prefs.json

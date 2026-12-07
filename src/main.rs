@@ -85,10 +85,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Verified FEN: {}", fen);
         }
         "watch" => {
-            let saved_key = license::load_saved_key()
-                .ok_or("No license key saved. Launch the GUI first to activate your 16-digit key.")?;
-            let session = license::verify_license_online(&saved_key, None)
-                .map_err(|e| format!("License check failed: {}", e.message()))?;
+            let saved = license::load_saved_session()
+                .ok_or("No session saved. Launch the GUI first to sign in.")?;
+            let session = license::refresh_session_online(
+                &saved.username,
+                &saved.session_token,
+                &saved.session_id,
+            )
+            .map_err(|e| format!("Session check failed: {}", e.message()))?;
             let config = VisionConfig::load(resolve_writable_path(DEFAULT_CONFIG_PATH))?;
             let templates = TemplateSet::load(resolve_asset_path(DEFAULT_TEMPLATES_DIR))?;
             let mut tracker = BoardTracker::new(config, templates);

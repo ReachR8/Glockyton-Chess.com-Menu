@@ -35,6 +35,27 @@ const MOVE_RATING_DISPLAY_DURATION: Duration = Duration::from_millis(3500);
 const MIN_MOVETIME_MS: u16 = 15;
 const LICENSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(180);
 
+fn effective_prefs_for_tier(prefs: &AppPreferences, is_paid: bool) -> AppPreferences {
+    if is_paid {
+        return prefs.clone();
+    }
+    let mut out = prefs.clone();
+    out.human_play = false;
+    out.smart_timing = false;
+    out.blunder_protection = false;
+    out.explain_mode = false;
+    out.move_ratings_enabled = false;
+    out.show_eval_bar = false;
+    out.show_multi_arrows = false;
+    out.theme_preset = ThemePreset::Nord;
+    out.arrow_shape = ArrowShape::Classic;
+    out.highlight_style = HighlightStyle::FillAndBorder;
+    out.effect_glow = false;
+    out.effect_pulse = false;
+    out.effect_shadow = true;
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainTab {
     Play,
@@ -930,7 +951,7 @@ impl ChessCoachApp {
             .license_session
             .as_ref()
             .is_some_and(|s| s.tier != "lite_1d");
-        let prefs = self.prefs.clone();
+        let prefs = effective_prefs_for_tier(&self.prefs, is_paid);
         let pal = prefs.active_palette();
 
         let eval_bar_outer_w = if prefs.show_eval_bar && region.x >= 20 {
@@ -1391,7 +1412,13 @@ impl eframe::App for ChessCoachApp {
             }
         }
 
-        let ui_pal = UiPalette::from_theme(self.prefs.active_palette());
+        let is_paid_for_ui = self
+            .license_session
+            .as_ref()
+            .is_some_and(|s| s.tier != "lite_1d");
+        let ui_pal = UiPalette::from_theme(
+            effective_prefs_for_tier(&self.prefs, is_paid_for_ui).active_palette(),
+        );
         let panel_frame = egui::Frame::NONE
             .fill(ui_pal.bg_base)
             .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)))
@@ -1770,17 +1797,22 @@ impl eframe::App for ChessCoachApp {
                             ui.add_space(6.0);
                             let mut qt = if self.movetime_ms <= 60 {
                                 QuickTempo::Bullet
-                            } else if self.movetime_ms <= 250 {
+                            } else if self.movetime_ms <= 250 || session.max_movetime_ms < 500 {
                                 QuickTempo::Blitz
                             } else {
                                 QuickTempo::Rapid
+                            };
+                            let rapid_lbl = if session.max_movetime_ms >= 500 {
+                                "Rapid · 500ms"
+                            } else {
+                                "Rapid (Paid)"
                             };
                             if ui_widgets::segmented_pills(
                                 ui,
                                 &[
                                     (QuickTempo::Bullet, "Bullet · 35ms"),
                                     (QuickTempo::Blitz, "Blitz · 100ms"),
-                                    (QuickTempo::Rapid, "Rapid · 500ms"),
+                                    (QuickTempo::Rapid, rapid_lbl),
                                 ],
                                 &mut qt,
                                 &ui_pal,
@@ -1790,7 +1822,11 @@ impl eframe::App for ChessCoachApp {
                                     QuickTempo::Bullet => (35u16, TempoPreset::Bullet),
                                     QuickTempo::Blitz => (100u16, TempoPreset::Blitz),
                                     QuickTempo::Rapid => {
-                                        (500u16.min(session.max_movetime_ms), TempoPreset::Rapid)
+                                        if session.max_movetime_ms >= 500 {
+                                            (500u16, TempoPreset::Rapid)
+                                        } else {
+                                            (session.max_movetime_ms, TempoPreset::Blitz)
+                                        }
                                     }
                                 };
                                 self.movetime_ms = ms.min(session.max_movetime_ms);
@@ -1803,7 +1839,7 @@ impl eframe::App for ChessCoachApp {
 
                         ui.add_space(8.0);
 
-                        // 2. Original 2x2 Tactical Playstyle Matrix
+                        // 2. Original 2x2 Tactical Playstyle Matrix (Paid Only)
                         let mut changed = false;
                         let tile_w = ((ui.available_width() - 8.0) * 0.5).max(120.0);
                         let tile_sz = Vec2::new(tile_w, 60.0);
@@ -1818,8 +1854,9 @@ impl eframe::App for ChessCoachApp {
                                 IconKind::Human,
                                 "Humanize",
                                 &h_sub,
+                                !is_paid_tier,
                                 &mut self.prefs.human_play,
-                                "Mirrors real human move choices at your Elo",
+                                "Paid: mirrors real human move choices at your Elo",
                                 &ui_pal,
                                 tile_sz,
                             );
@@ -1833,8 +1870,9 @@ impl eframe::App for ChessCoachApp {
                                 } else {
                                     "Unfiltered"
                                 },
+                                !is_paid_tier,
                                 &mut self.prefs.blunder_protection,
-                                "Prevents obvious blunders at higher ratings",
+                                "Paid: prevents obvious blunders at higher ratings",
                                 &ui_pal,
                                 tile_sz,
                             );
@@ -1850,8 +1888,9 @@ impl eframe::App for ChessCoachApp {
                                 } else {
                                     "Instant"
                                 },
+                                !is_paid_tier,
                                 &mut self.prefs.smart_timing,
-                                "Varies think delay by position complexity",
+                                "Paid: varies think delay by position complexity",
                                 &ui_pal,
                                 tile_sz,
                             );
@@ -1865,8 +1904,9 @@ impl eframe::App for ChessCoachApp {
                                 } else {
                                     "Off"
                                 },
+                                !is_paid_tier,
                                 &mut self.prefs.explain_mode,
-                                "Hover any arrow on board to see why it is played",
+                                "Paid: hover any arrow on board to see why it is played",
                                 &ui_pal,
                                 tile_sz,
                             );
@@ -1895,9 +1935,9 @@ impl eframe::App for ChessCoachApp {
                                     ui,
                                     IconKind::EvalBar,
                                     "Live Eval Bar",
-                                    false,
+                                    !is_paid_tier,
                                     &mut self.prefs.show_eval_bar,
-                                    "Show vertical advantage bar alongside the board",
+                                    "Paid: show vertical advantage bar alongside the board",
                                     &ui_pal,
                                 );
                                 ui_widgets::hairline_divider(ui);
@@ -2239,7 +2279,31 @@ impl eframe::App for ChessCoachApp {
                         }
                     }
                     MainTab::Themes => {
-                        egui::ScrollArea::vertical()
+                        if !is_paid_tier {
+                            ui_widgets::glass_card(
+                                ui,
+                                &ui_pal,
+                                14,
+                                egui::Margin::same(16),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Overlay Themes (Paid Only)")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(ui_pal.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Lite uses the default Nord Classic overlay. Upgrade to a Paid key at glockyton.cc to unlock Dracula, Catppuccin, Tokyo Night, Gruvbox, Custom colors, Arrow Shapes, Square Highlights, and Glow/Pulse effects.",
+                                        )
+                                        .size(12.0)
+                                        .color(ui_pal.muted),
+                                    );
+                                },
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
                             .max_height(content_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -2512,6 +2576,7 @@ impl eframe::App for ChessCoachApp {
                                     self.sync_prefs(true);
                                 }
                             });
+                        }
                     }
                     MainTab::Account => {
                         egui::ScrollArea::vertical()
@@ -2755,10 +2820,11 @@ fn handle_settled_fen(
         return;
     }
 
-    let prefs_snap = prefs_shared
+    let raw_prefs = prefs_shared
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let prefs_snap = effective_prefs_for_tier(&raw_prefs, is_paid_tier);
     let movetime_ms = movetime_shared
         .load(Ordering::Relaxed)
         .min(max_movetime_shared.load(Ordering::Relaxed))

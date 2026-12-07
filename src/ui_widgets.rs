@@ -269,39 +269,48 @@ pub fn feature_tile(
     icon: IconKind,
     title: &str,
     subtitle: &str,
+    paid_locked: bool,
     value: &mut bool,
     hover_text: &str,
     pal: &UiPalette,
     size: Vec2,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let sense = if paid_locked { Sense::hover() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let mut changed = false;
-    if resp.clicked() {
+    if !paid_locked && resp.clicked() {
         *value = !*value;
         changed = true;
     }
 
+    let active = *value && !paid_locked;
     let how_on = ui
         .ctx()
-        .animate_bool_responsive(resp.id.with("tile"), *value);
-    let fill = if *value {
+        .animate_bool_responsive(resp.id.with("tile"), active);
+    let fill = if active {
         Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 34)
-    } else if resp.hovered() {
+    } else if !paid_locked && resp.hovered() {
         Color32::from_rgba_unmultiplied(255, 255, 255, 16)
     } else {
         pal.card_bg
     };
-    let border = if *value {
+    let border = if active {
         Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 145)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+        Color32::from_rgba_unmultiplied(255, 255, 255, if paid_locked { 14 } else { 24 })
     };
 
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(11), fill);
     p.rect_stroke(rect, CornerRadius::same(11), Stroke::new(1.0, border), StrokeKind::Inside);
 
-    let icon_col = if *value { pal.accent_light } else { pal.muted };
+    let icon_col = if paid_locked {
+        Color32::from_rgb(108, 112, 124)
+    } else if active {
+        pal.accent_light
+    } else {
+        pal.muted
+    };
     draw_icon(
         p,
         Pos2::new(rect.left() + 18.0, rect.top() + 17.0),
@@ -310,21 +319,45 @@ pub fn feature_tile(
         icon_col,
     );
 
-    // Top-right glowing status dot
-    let dot_col = lerp_color(Color32::from_rgb(78, 82, 95), pal.accent_light, how_on);
-    p.circle_filled(Pos2::new(rect.right() - 12.0, rect.top() + 12.0), 3.8, dot_col);
+    if paid_locked {
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(rect.right() - 24.0, rect.top() + 14.0),
+            Vec2::new(34.0, 15.0),
+        );
+        p.rect_filled(
+            badge_rect,
+            CornerRadius::same(5),
+            Color32::from_rgba_unmultiplied(251, 191, 36, 35),
+        );
+        p.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "PAID",
+            FontId::proportional(9.0),
+            Color32::from_rgb(251, 191, 36),
+        );
+    } else {
+        let dot_col = lerp_color(Color32::from_rgb(78, 82, 95), pal.accent_light, how_on);
+        p.circle_filled(Pos2::new(rect.right() - 12.0, rect.top() + 12.0), 3.8, dot_col);
+    }
 
     p.text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 23.0),
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(12.5),
-        if *value { Color32::WHITE } else { pal.text },
+        if paid_locked {
+            Color32::from_rgb(135, 140, 152)
+        } else if active {
+            Color32::WHITE
+        } else {
+            pal.text
+        },
     );
     p.text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 10.0),
         egui::Align2::LEFT_CENTER,
-        subtitle,
+        if paid_locked { "Paid Only" } else { subtitle },
         FontId::proportional(10.0),
         pal.muted,
     );

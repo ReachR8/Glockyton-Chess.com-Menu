@@ -834,7 +834,7 @@ impl ChessCoachApp {
                     let screen_rect = ui.max_rect();
                     let response =
                         ui.allocate_rect(screen_rect, egui::Sense::click_and_drag());
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
 
                     let painter = ui.painter();
                     let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -844,25 +844,34 @@ impl ChessCoachApp {
                     painter.rect_filled(
                         screen_rect,
                         CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                        Color32::from_rgba_unmultiplied(8, 10, 14, 145),
                     );
 
-                    // Top instruction banner
+                    let accent = Color32::from_rgb(20, 184, 166);
+                    let accent_hi = Color32::from_rgb(94, 234, 212);
+
+                    // Top instruction pill
                     let banner_rect = Rect::from_center_size(
-                        Pos2::new(screen_rect.center().x, screen_rect.top() + 36.0),
-                        Vec2::new(430.0, 36.0),
+                        Pos2::new(screen_rect.center().x, screen_rect.top() + 34.0),
+                        Vec2::new(500.0, 34.0),
                     );
                     painter.rect_filled(
                         banner_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(20, 20, 25, 225),
+                        CornerRadius::same(10),
+                        Color32::from_rgba_unmultiplied(15, 18, 25, 232),
+                    );
+                    painter.rect_stroke(
+                        banner_rect,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(94, 234, 212, 95)),
+                        egui::StrokeKind::Inside,
                     );
                     painter.text(
                         banner_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Drag a box around the 8x8 chessboard (Esc to cancel)",
-                        FontId::proportional(16.0),
-                        Color32::WHITE,
+                        "Drag across the 8x8 chessboard  ·  Hold Shift for square  ·  Esc to cancel",
+                        FontId::proportional(13.5),
+                        Color32::from_rgb(226, 232, 240),
                     );
 
                     if response.drag_started() {
@@ -873,8 +882,20 @@ impl ChessCoachApp {
                         self.snip_current = response.interact_pointer_pos();
                     }
 
+                    let shift_held = ui.input(|i| i.modifiers.shift);
                     if let (Some(start), Some(curr)) = (self.snip_start, self.snip_current) {
-                        let sel = Rect::from_two_pos(start, curr).intersect(screen_rect);
+                        let end = if shift_held {
+                            let dx = curr.x - start.x;
+                            let dy = curr.y - start.y;
+                            let side = dx.abs().max(dy.abs());
+                            Pos2::new(
+                                start.x + side * if dx >= 0.0 { 1.0 } else { -1.0 },
+                                start.y + side * if dy >= 0.0 { 1.0 } else { -1.0 },
+                            )
+                        } else {
+                            curr
+                        };
+                        let sel = Rect::from_two_pos(start, end).intersect(screen_rect);
                         if sel.width() > 1.0 && sel.height() > 1.0 {
                             // Draw bright untinted cutout of the screenshot inside the selection
                             let u0 = (sel.left() - screen_rect.left()) / screen_rect.width();
@@ -884,15 +905,15 @@ impl ChessCoachApp {
                             let sel_uv = Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1));
                             painter.image(tex_id, sel, sel_uv, Color32::WHITE);
 
-                            // Green border + 8x8 alignment grid
+                            // Crisp teal border + 8x8 alignment grid
                             painter.rect_stroke(
                                 sel,
                                 CornerRadius::ZERO,
-                                Stroke::new(2.5, Color32::from_rgb(46, 204, 113)),
+                                Stroke::new(2.0, accent),
                                 egui::StrokeKind::Outside,
                             );
 
-                            let grid_color = Color32::from_rgba_unmultiplied(46, 204, 113, 140);
+                            let grid_color = Color32::from_rgba_unmultiplied(94, 234, 212, 95);
                             for i in 1..8 {
                                 let t = i as f32 / 8.0;
                                 let x = sel.left() + sel.width() * t;
@@ -907,11 +928,61 @@ impl ChessCoachApp {
                                 );
                             }
 
+                            // Corner L-brackets
+                            let arm = 10.0_f32.min(sel.width() * 0.25).min(sel.height() * 0.25);
+                            let bracket_stroke = Stroke::new(2.5, accent_hi);
+                            for (cx, sx) in [(sel.left(), 1.0_f32), (sel.right(), -1.0_f32)] {
+                                for (cy, sy) in [(sel.top(), 1.0_f32), (sel.bottom(), -1.0_f32)] {
+                                    painter.line_segment(
+                                        [Pos2::new(cx, cy), Pos2::new(cx + sx * arm, cy)],
+                                        bracket_stroke,
+                                    );
+                                    painter.line_segment(
+                                        [Pos2::new(cx, cy), Pos2::new(cx, cy + sy * arm)],
+                                        bracket_stroke,
+                                    );
+                                }
+                            }
+
+                            let px_w = ((u1 - u0) * mon_w as f32).round() as u32;
+                            let px_h = ((v1 - v0) * mon_h as f32).round() as u32;
+
+                            // Floating pixel dimension badge anchored outside selection
+                            let dim_text = format!("{} × {} px", px_w, px_h);
+                            let badge_y = if sel.bottom() + 28.0 <= screen_rect.bottom() {
+                                sel.bottom() + 16.0
+                            } else {
+                                (sel.top() - 16.0).max(screen_rect.top() + 16.0)
+                            };
+                            let badge_rect = Rect::from_center_size(
+                                Pos2::new(
+                                    sel.center().x.clamp(screen_rect.left() + 60.0, screen_rect.right() - 60.0),
+                                    badge_y,
+                                ),
+                                Vec2::new(104.0, 22.0),
+                            );
+                            painter.rect_filled(
+                                badge_rect,
+                                CornerRadius::same(6),
+                                Color32::from_rgba_unmultiplied(15, 18, 25, 232),
+                            );
+                            painter.rect_stroke(
+                                badge_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(94, 234, 212, 110)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                badge_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                dim_text,
+                                FontId::monospace(11.5),
+                                accent_hi,
+                            );
+
                             if response.drag_stopped() {
                                 let px_x = mon_x + (u0 * mon_w as f32).round() as i32;
                                 let px_y = mon_y + (v0 * mon_h as f32).round() as i32;
-                                let px_w = ((u1 - u0) * mon_w as f32).round() as u32;
-                                let px_h = ((v1 - v0) * mon_h as f32).round() as u32;
                                 if px_w >= 64 && px_h >= 64 {
                                     finished_region = Some(BoardRegion {
                                         x: px_x,
@@ -924,11 +995,9 @@ impl ChessCoachApp {
                                 }
                             }
                         }
-                    }
-
-                    // Always draw a crisp custom crosshair at the pointer position
-                    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                        let guide = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+                    } else if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                        // Subtle edge-alignment hairlines before dragging (native Crosshair cursor sits cleanly on top)
+                        let guide = Color32::from_rgba_unmultiplied(94, 234, 212, 65);
                         painter.line_segment(
                             [Pos2::new(pos.x, screen_rect.top()), Pos2::new(pos.x, screen_rect.bottom())],
                             Stroke::new(1.0, guide),
@@ -936,15 +1005,6 @@ impl ChessCoachApp {
                         painter.line_segment(
                             [Pos2::new(screen_rect.left(), pos.y), Pos2::new(screen_rect.right(), pos.y)],
                             Stroke::new(1.0, guide),
-                        );
-                        let arm = 12.0;
-                        painter.line_segment(
-                            [Pos2::new(pos.x - arm, pos.y), Pos2::new(pos.x + arm, pos.y)],
-                            Stroke::new(2.0, Color32::from_rgb(46, 204, 113)),
-                        );
-                        painter.line_segment(
-                            [Pos2::new(pos.x, pos.y - arm), Pos2::new(pos.x, pos.y + arm)],
-                            Stroke::new(2.0, Color32::from_rgb(46, 204, 113)),
                         );
                     }
                 });
@@ -1847,22 +1907,17 @@ impl eframe::App for ChessCoachApp {
                             ui.add_space(6.0);
                             let mut qt = if self.movetime_ms <= 60 {
                                 QuickTempo::Bullet
-                            } else if self.movetime_ms <= 250 || session.max_movetime_ms < 500 {
+                            } else if self.movetime_ms <= 250 {
                                 QuickTempo::Blitz
                             } else {
                                 QuickTempo::Rapid
-                            };
-                            let rapid_lbl = if session.max_movetime_ms >= 500 {
-                                "Rapid · 500ms"
-                            } else {
-                                "Rapid (Paid)"
                             };
                             if ui_widgets::segmented_pills(
                                 ui,
                                 &[
                                     (QuickTempo::Bullet, "Bullet · 35ms"),
                                     (QuickTempo::Blitz, "Blitz · 100ms"),
-                                    (QuickTempo::Rapid, rapid_lbl),
+                                    (QuickTempo::Rapid, "Rapid · 500ms"),
                                 ],
                                 &mut qt,
                                 &ui_pal,
@@ -1871,15 +1926,9 @@ impl eframe::App for ChessCoachApp {
                                 let (ms, tempo) = match qt {
                                     QuickTempo::Bullet => (35u16, TempoPreset::Bullet),
                                     QuickTempo::Blitz => (100u16, TempoPreset::Blitz),
-                                    QuickTempo::Rapid => {
-                                        if session.max_movetime_ms >= 500 {
-                                            (500u16, TempoPreset::Rapid)
-                                        } else {
-                                            (session.max_movetime_ms, TempoPreset::Blitz)
-                                        }
-                                    }
+                                    QuickTempo::Rapid => (500u16, TempoPreset::Rapid),
                                 };
-                                self.movetime_ms = ms.min(session.max_movetime_ms);
+                                self.movetime_ms = ms.min(session.max_movetime_ms.max(500));
                                 self.movetime_shared
                                     .store(self.movetime_ms, Ordering::Relaxed);
                                 self.prefs.tempo = tempo;

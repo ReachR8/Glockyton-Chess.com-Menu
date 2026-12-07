@@ -143,6 +143,161 @@ fn path_clear(
     true
 }
 
+fn is_legal_non_castling_move(
+    board: &[[Option<char>; 8]; 8],
+    fr: usize,
+    fc: usize,
+    tr: usize,
+    tc: usize,
+    mover: PlayerColor,
+    ep_sq: Option<(usize, usize)>,
+) -> bool {
+    let Some(piece) = board[fr][fc] else {
+        return false;
+    };
+    if !is_piece_of(piece, mover) || (fr == tr && fc == tc) {
+        return false;
+    }
+    if board[tr][tc].is_some_and(|p| is_piece_of(p, mover)) {
+        return false;
+    }
+
+    let mut is_ep = false;
+    if piece.eq_ignore_ascii_case(&'P') {
+        let white = matches!(mover, PlayerColor::White);
+        let dir = if white { -1isize } else { 1isize };
+        let dr = tr as isize - fr as isize;
+        let dc = fc.abs_diff(tc);
+        if dc == 0 {
+            if board[tr][tc].is_some() {
+                return false;
+            }
+            if dr == dir {
+                // valid single push
+            } else if dr == 2 * dir && fr == if white { 6 } else { 1 } {
+                let mid = (fr as isize + dir) as usize;
+                if board[mid][fc].is_some() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if dc == 1 && dr == dir {
+            if board[tr][tc].is_some() {
+                // valid diagonal capture
+            } else if ep_sq == Some((tr, tc))
+                && board[fr][tc] == Some(if white { 'p' } else { 'P' })
+            {
+                is_ep = true;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else if !can_piece_reach_square(board, fr, fc, tr, tc, piece) {
+        return false;
+    }
+
+    let mut scratch = *board;
+    scratch[fr][fc] = None;
+    if is_ep {
+        scratch[fr][tc] = None;
+    }
+    scratch[tr][tc] = Some(piece);
+    find_king(&scratch, mover).is_some_and(|(kr, kc)| {
+        !is_square_attacked(&scratch, kr, kc, opponent(mover))
+    })
+}
+
+pub fn has_any_legal_move(board: &[[Option<char>; 8]; 8], side: PlayerColor) -> bool {
+    for fr in 0..8 {
+        for fc in 0..8 {
+            if !board[fr][fc].is_some_and(|p| is_piece_of(p, side)) {
+                continue;
+            }
+            for tr in 0..8 {
+                for tc in 0..8 {
+                    if is_legal_non_castling_move(board, fr, fc, tr, tc, side, None) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `uci` is legal in the full `fen` (including castling rights and king safety).
+pub fn is_legal_uci_move_in_fen(fen: &str, uci: &str) -> bool {
+    let Some(board) = parse_board(fen) else {
+        return false;
+    };
+    if !uci.is_ascii() || !(4..=5).contains(&uci.len()) {
+        return false;
+    }
+    let Some((fr, fc)) = parse_sq(&uci[0..2]) else {
+        return false;
+    };
+    let Some((tr, tc)) = parse_sq(&uci[2..4]) else {
+        return false;
+    };
+    let mut parts = fen.split_whitespace();
+    let _placement = parts.next();
+    let mover = match parts.next() {
+        Some("b") => PlayerColor::Black,
+        _ => PlayerColor::White,
+    };
+    let castling = parts.next().unwrap_or("-");
+    let ep_sq = parts.next().and_then(|s| if s == "-" { None } else { parse_sq(s) });
+
+    let Some(piece) = board[fr][fc] else {
+        return false;
+    };
+    if !is_piece_of(piece, mover) {
+        return false;
+    }
+
+    let promo = uci.as_bytes().get(4).map(|b| (*b as char).to_ascii_uppercase());
+    if piece.eq_ignore_ascii_case(&'P') {
+        let back_rank = if matches!(mover, PlayerColor::White) { 0 } else { 7 };
+        if tr == back_rank {
+            if !matches!(promo, Some('Q' | 'R' | 'B' | 'N')) {
+                return false;
+            }
+        } else if promo.is_some() {
+            return false;
+        }
+    } else if promo.is_some() {
+        return false;
+    }
+
+    if piece.eq_ignore_ascii_case(&'K') && fc.abs_diff(tc) == 2 && fr == tr {
+        let home_row = if matches!(mover, PlayerColor::White) { 7 } else { 0 };
+        if fr != home_row || fc != 4 || !matches!(tc, 2 | 6) {
+            return false;
+        }
+        let opp = opponent(mover);
+        let (right_ch, rook_col, pass_col, empty_cols): (char, usize, usize, &[usize]) = if tc == 6 {
+            (if home_row == 7 { 'K' } else { 'k' }, 7, 5, &[5, 6])
+        } else {
+            (if home_row == 7 { 'Q' } else { 'q' }, 0, 3, &[1, 2, 3])
+        };
+        let expected_rook = if home_row == 7 { 'R' } else { 'r' };
+        if !castling.contains(right_ch) || board[home_row][rook_col] != Some(expected_rook) {
+            return false;
+        }
+        if empty_cols.iter().any(|&c| board[home_row][c].is_some()) {
+            return false;
+        }
+        return !is_square_attacked(&board, home_row, 4, opp)
+            && !is_square_attacked(&board, home_row, pass_col, opp)
+            && !is_square_attacked(&board, home_row, tc, opp);
+    }
+
+    is_legal_non_castling_move(&board, fr, fc, tr, tc, mover, ep_sq)
+}
+
 pub fn uci_to_san(
     board: &[[Option<char>; 8]; 8],
     uci: &str,
@@ -269,7 +424,11 @@ pub fn uci_to_san(
 
     if let Some((kr, kc)) = find_king(&next, opponent(mover)) {
         if is_square_attacked(&next, kr, kc, mover) {
-            san.push('+');
+            if has_any_legal_move(&next, opponent(mover)) {
+                san.push('+');
+            } else {
+                san.push('#');
+            }
         }
     }
 
@@ -473,7 +632,14 @@ pub fn explain_move(
         push_reason(&mut reasons, reason);
     }
 
-    if gives_check {
+    let gives_mate = san.ends_with('#');
+    if gives_mate {
+        headline = Some("Checkmate!".to_string());
+        push_reason(
+            &mut reasons,
+            "Delivers checkmate, leaving the opponent with no legal reply".to_string(),
+        );
+    } else if gives_check {
         if headline.is_none() {
             headline = Some("Forcing Check".to_string());
         }
@@ -642,5 +808,22 @@ mod tests {
         let exp = explain_move("6k1/8/8/r1Rp4/8/8/8/6K1 w - - 0 1",
             "c5d5", &[], None, PlayerColor::White, None, None);
         assert!(exp.reasons.iter().any(|r| r.contains("recapture on d5")));
+    }
+
+    #[test]
+    fn checkmate_formats_with_hash_instead_of_plus() {
+        let mate_board = parse_board("6k1/5ppp/8/8/8/8/8/2Q3K1 w - - 0 1").unwrap();
+        let (san, _) = uci_to_san(&mate_board, "c1c8", PlayerColor::White);
+        assert_eq!(san, "Qc8#");
+
+        // Qh7# with bishop support and empty h7, plus Qxh7# capture mate
+        let qh7_fen = "5rk1/5pp1/8/8/8/3B4/7Q/6K1 w - - 0 1";
+        let exp = explain_move(qh7_fen, "h2h7", &[], None, PlayerColor::White, None, None);
+        assert_eq!(exp.san, "Qh7#");
+        assert_eq!(exp.headline, "Checkmate!");
+
+        let qxh7_fen = "5rk1/5ppp/8/8/8/3B4/7Q/6K1 w - - 0 1";
+        let exp_cap = explain_move(qxh7_fen, "h2h7", &[], None, PlayerColor::White, None, None);
+        assert_eq!(exp_cap.san, "Qxh7#");
     }
 }

@@ -755,12 +755,14 @@ impl ChessCoachApp {
             let mut tracker = BoardTracker::new(config, templates);
             let mut game_state = GameState::new();
             let mut last_valid_fen: Option<String> = None;
+            let mut last_full_fen: Option<String> = None;
             let mut pending_fen: Option<String> = None;
             let mut invalid_streak: u8 = 0;
 
             while !stop_clone.load(Ordering::Relaxed) {
                 if retry_clone.swap(false, Ordering::Relaxed) {
                     last_valid_fen = None;
+                    last_full_fen = None;
                     pending_fen = None;
                     tracker.reset_cache();
                 }
@@ -784,6 +786,7 @@ impl ChessCoachApp {
                                     config.player_color,
                                     &mut game_state,
                                     &mut last_valid_fen,
+                                    &mut last_full_fen,
                                     &rating_queue,
                                     &mut stockfish,
                                     applied_elo,
@@ -835,6 +838,7 @@ impl ChessCoachApp {
                             config.player_color,
                             &mut game_state,
                             &mut last_valid_fen,
+                            &mut last_full_fen,
                             &rating_queue,
                             &mut stockfish,
                             applied_elo,
@@ -3096,6 +3100,7 @@ fn handle_settled_fen(
     player_color: PlayerColor,
     game_state: &mut GameState,
     last_valid_fen: &mut Option<String>,
+    last_full_fen: &mut Option<String>,
     rating_queue: &RatingQueue,
     stockfish: &mut StockfishEngine,
     applied_elo: u16,
@@ -3132,8 +3137,10 @@ fn handle_settled_fen(
         .as_deref()
         .and_then(|prev| infer_uci_move(prev, &fen, player_color));
 
-    let previous = last_valid_fen.replace(fen.clone());
+    *last_valid_fen = Some(fen.clone());
     let fen = game_state.update_and_format_fen(&fen, player_color);
+    let engine_pos = game_state.engine_position(&fen);
+    let prev_full = last_full_fen.replace(fen.clone());
 
     let mut played_book = false;
     let book_choice = opening_shared.lock().ok().and_then(|guard| {
@@ -3144,8 +3151,8 @@ fn handle_settled_fen(
             PlayerColor::White => guard.white_opening_id.as_str(),
             PlayerColor::Black => guard.black_opening_id.as_str(),
         };
-        if let (Some(prev), Some(played)) = (previous.as_deref(), played_move.as_deref()) {
-            played_book = openings::book_move_for_opening(&guard.openings, active_id, prev, player_color) == Some(played);
+        if let (Some(prev_f), Some(played)) = (prev_full.as_deref(), played_move.as_deref()) {
+            played_book = openings::book_move_for_opening(&guard.openings, active_id, prev_f, player_color) == Some(played);
         }
         openings::book_move_for_opening(&guard.openings, active_id, &fen, player_color).map(
             |mv| {
@@ -3166,7 +3173,7 @@ fn handle_settled_fen(
     let mut queued_pending = 0usize;
     if is_paid_tier
         && prefs_snap.move_ratings_enabled
-        && let (Some(before_fen), Some(played_mv)) = (previous, played_move.clone())
+        && let (Some(before_fen), Some(played_mv)) = (prev_full, played_move.clone())
     {
         let (lock, cvar) = &**rating_queue;
         if let Ok(mut guard) = lock.lock() {
@@ -3252,7 +3259,7 @@ fn handle_settled_fen(
         };
         let keep_engine_elo = !prefs_snap.human_play && applied_elo >= MIN_ELO;
         let mpv_res = stockfish.set_limit_strength(keep_engine_elo).and_then(|()|
-            stockfish.analyze_multipv_movetime(&fen, movetime_ms, multipv, Some(stop_flag.as_ref())));
+            stockfish.analyze_multipv_position_movetime(&engine_pos, movetime_ms, multipv, Some(stop_flag.as_ref())));
         let restored = stockfish.set_limit_strength(true);
         let mpv_res = mpv_res.and_then(|lines| restored.map(|()| lines));
 
@@ -3346,8 +3353,8 @@ fn handle_settled_fen(
     let mut last_update_at: Option<Instant> = None;
 
     let _ = stockfish.set_limit_strength(applied_elo < engine::MAX_ELO);
-    let analysis_res = stockfish.analyze_fen_movetime_streaming(
-        &fen,
+    let analysis_res = stockfish.analyze_position_movetime_streaming(
+        &engine_pos,
         movetime_ms,
         Some(stop_flag.as_ref()),
         |depth, pv_move, eval| {

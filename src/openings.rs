@@ -158,6 +158,7 @@ pub fn book_move_for_opening<'a>(
         .iter()
         .find(|(pos, _)| pos == placement)
         .map(|(_, mv)| mv.as_str())
+        .filter(|mv| crate::explain::is_legal_uci_move_in_fen(fen, mv))
 }
 
 #[cfg(test)]
@@ -228,6 +229,36 @@ mod tests {
         );
         assert_eq!(
             book_move_for_opening(&list, OPENING_NONE_ID, start, PlayerColor::White),
+            None
+        );
+
+        let castle_book = vec![RuntimeOpening {
+            id: "castle_line".into(),
+            name: "Castle Line".into(),
+            eco: "C50".into(),
+            side: OpeningSide::White,
+            line: "O-O".into(),
+            tags: "".into(),
+            book: vec![(
+                "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R".into(),
+                "e1g1".into(),
+            )],
+        }];
+        let legal_fen =
+            "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+        let lost_rights_fen =
+            "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - - 6 5";
+        assert_eq!(
+            book_move_for_opening(&castle_book, "castle_line", legal_fen, PlayerColor::White),
+            Some("e1g1")
+        );
+        assert_eq!(
+            book_move_for_opening(
+                &castle_book,
+                "castle_line",
+                lost_rights_fen,
+                PlayerColor::White
+            ),
             None
         );
     }

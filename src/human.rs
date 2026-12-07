@@ -115,7 +115,11 @@ pub fn classify_complexity(candidates: &[CandidateLine]) -> &'static str {
     let [best, second, ..] = scores.as_slice() else { return "Standard" };
     let gap = best.saturating_sub(*second);
     if gap >= 240 {
-        "Obvious"
+        if *second >= 500 {
+            "Obvious"
+        } else {
+            "Critical"
+        }
     } else if gap <= 28 && candidates.len() >= 3 {
         "Critical"
     } else {
@@ -347,7 +351,14 @@ mod tests {
 
     #[test]
     fn test_smart_timing_scales_with_complexity() {
-        let obvious = vec![
+        let single_reply = vec![CandidateLine {
+            rank: 1,
+            uci_move: "g1h1".to_string(),
+            eval: Some(EvalScore::Centipawns(-120)),
+            pv: vec!["g1h1".to_string()],
+            depth: 12,
+        }];
+        let only_saving_move = vec![
             CandidateLine {
                 rank: 1,
                 uci_move: "e2e4".to_string(),
@@ -393,10 +404,13 @@ mod tests {
             blunder_protection: true,
             tempo: TempoPreset::Blitz,
         };
-        let (d_obv, c_obv) = compute_smart_delay_ms(&obvious, cfg);
+        let (d_obv, c_obv) = compute_smart_delay_ms(&single_reply, cfg);
+        let (d_only, c_only) = compute_smart_delay_ms(&only_saving_move, cfg);
         let (d_crit, c_crit) = compute_smart_delay_ms(&critical, cfg);
         assert_eq!(c_obv, "Obvious");
+        assert_eq!(c_only, "Critical");
         assert_eq!(c_crit, "Critical");
-        assert!(d_crit > d_obv, "critical {d_crit}ms should exceed obvious {d_obv}ms");
+        assert!(d_only > d_obv, "only-move gap {d_only}ms should exceed forced {d_obv}ms");
+        assert!(d_crit > d_obv, "critical {d_crit}ms should exceed forced {d_obv}ms");
     }
 }

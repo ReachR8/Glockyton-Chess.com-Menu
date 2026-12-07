@@ -1051,6 +1051,8 @@ pub struct GameState {
     revoke_streaks: [u8; 4],
     en_passant: Option<String>,
     prev_board: Option<[[Option<char>; 8]; 8]>,
+    tracked_from_startpos: bool,
+    move_history: Vec<String>,
 }
 
 impl GameState {
@@ -1063,6 +1065,16 @@ impl GameState {
             revoke_streaks: [0; 4],
             en_passant: None,
             prev_board: None,
+            tracked_from_startpos: false,
+            move_history: Vec::new(),
+        }
+    }
+
+    pub fn engine_position(&self, formatted_fen: &str) -> crate::engine::EnginePosition {
+        if self.tracked_from_startpos {
+            crate::engine::EnginePosition::StartposMoves(self.move_history.clone())
+        } else {
+            crate::engine::EnginePosition::Fen(formatted_fen.to_string())
         }
     }
 
@@ -1079,14 +1091,21 @@ impl GameState {
             self.black_queen_side = true;
             self.revoke_streaks = [0; 4];
             self.en_passant = None;
+            self.tracked_from_startpos = true;
+            self.move_history.clear();
         }
 
-        let legal_transition = self.prev_board.as_ref().is_some_and(|prev| {
+        let inferred_move = self.prev_board.as_ref().and_then(|prev| {
             let prev_fen = board_to_fen_placement(prev);
-            crate::analyzer::infer_uci_move(&prev_fen, placement, PlayerColor::White).is_some()
-                || crate::analyzer::infer_uci_move(&prev_fen, placement, PlayerColor::Black)
-                    .is_some()
+            let likely_mover = match active_color {
+                PlayerColor::White => PlayerColor::Black,
+                PlayerColor::Black => PlayerColor::White,
+            };
+            crate::analyzer::infer_uci_move(&prev_fen, placement, likely_mover).or_else(|| {
+                crate::analyzer::infer_uci_move(&prev_fen, placement, active_color)
+            })
         });
+        let legal_transition = inferred_move.is_some();
 
         let mut update_right = |right: &mut bool, idx: usize, present_on_home: bool| -> bool {
             if !*right {
@@ -1127,34 +1146,42 @@ impl GameState {
 
         if let Some(prev) = self.prev_board {
             if prev != board {
-                let mut found_ep = None;
-                for c in 0..8 {
-                    if prev[6][c] == Some('P')
-                        && prev[4][c].is_none()
-                        && board[6][c].is_none()
-                        && board[5][c].is_none()
-                        && board[4][c] == Some('P')
-                    {
-                        found_ep = Some(format!("{}3", (b'a' + c as u8) as char));
-                        break;
+                if let Some(mv) = inferred_move {
+                    if self.tracked_from_startpos {
+                        self.move_history.push(mv);
                     }
-                    if prev[1][c] == Some('p')
-                        && prev[3][c].is_none()
-                        && board[1][c].is_none()
-                        && board[2][c].is_none()
-                        && board[3][c] == Some('p')
-                    {
-                        found_ep = Some(format!("{}6", (b'a' + c as u8) as char));
-                        break;
+                    let mut found_ep = None;
+                    for c in 0..8 {
+                        if prev[6][c] == Some('P')
+                            && prev[4][c].is_none()
+                            && board[6][c].is_none()
+                            && board[5][c].is_none()
+                            && board[4][c] == Some('P')
+                        {
+                            found_ep = Some(format!("{}3", (b'a' + c as u8) as char));
+                            break;
+                        }
+                        if prev[1][c] == Some('p')
+                            && prev[3][c].is_none()
+                            && board[1][c].is_none()
+                            && board[2][c].is_none()
+                            && board[3][c] == Some('p')
+                        {
+                            found_ep = Some(format!("{}6", (b'a' + c as u8) as char));
+                            break;
+                        }
                     }
+                    self.en_passant = found_ep;
+                } else {
+                    // Missed two or more moves: adopt the new board as reference and drop stale history/EP
+                    self.en_passant = None;
+                    self.tracked_from_startpos = false;
+                    self.move_history.clear();
                 }
-                self.en_passant = found_ep;
             }
         }
 
-        if legal_transition || self.prev_board.is_none() {
-            self.prev_board = Some(board);
-        }
+        self.prev_board = Some(board);
 
         let mut castling = String::new();
         if emit_wk {
@@ -1701,6 +1728,60 @@ mod tests {
         let mut c = b.clone();
         c.put_pixel(11, 11, Rgba([200, 10, 10, 255]));
         assert!(!square_pixels_match(&a, &c, 0, 0, 32, 32));
+    }
+
+    #[test]
+    fn missed_two_moves_adopts_new_position_and_clears_en_passant() {
+        let mut gs = GameState::new();
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1";
+        let f0 = gs.update_and_format_fen(start, PlayerColor::White);
+        assert_eq!(
+            gs.engine_position(&f0),
+            crate::engine::EnginePosition::StartposMoves(vec![])
+        );
+
+        // Skip 1. e4 and 1... e5 directly -> two moves missed
+        let after_e4_e5 = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1";
+        let f_jump = gs.update_and_format_fen(after_e4_e5, PlayerColor::White);
+        assert_eq!(
+            f_jump,
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+        );
+        // History is now unknown after skipping moves
+        assert_eq!(
+            gs.engine_position(&f_jump),
+            crate::engine::EnginePosition::Fen(f_jump.clone())
+        );
+
+        // Next ordinary move (2. d4) must track cleanly against the adopted position
+        let after_d4 = "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(after_d4, PlayerColor::Black),
+            "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b KQkq d3 0 1"
+        );
+
+        // Tracking from startpos retains move history; starting midgame treats history as unknown
+        let mut gs_hist = GameState::new();
+        let _ = gs_hist.update_and_format_fen(start, PlayerColor::White);
+        let _ = gs_hist.update_and_format_fen(
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b - - 0 1",
+            PlayerColor::Black,
+        );
+        let f_c5 = gs_hist.update_and_format_fen(
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1",
+            PlayerColor::White,
+        );
+        assert_eq!(
+            gs_hist.engine_position(&f_c5),
+            crate::engine::EnginePosition::StartposMoves(vec!["e2e4".into(), "c7c5".into()])
+        );
+
+        let mut gs_mid = GameState::new();
+        let mid_fen = gs_mid.update_and_format_fen(after_d4, PlayerColor::Black);
+        assert_eq!(
+            gs_mid.engine_position(&mid_fen),
+            crate::engine::EnginePosition::Fen(mid_fen)
+        );
     }
 
     #[test]

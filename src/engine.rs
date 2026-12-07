@@ -161,6 +161,43 @@ pub struct CandidateLine {
     pub depth: u16,
 }
 
+/// Position input sent to Stockfish (`startpos` + confirmed move history when known, or raw `FEN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnginePosition {
+    Fen(String),
+    StartposMoves(Vec<String>),
+}
+
+impl EnginePosition {
+    pub fn to_uci_command(&self) -> io::Result<String> {
+        match self {
+            EnginePosition::Fen(fen) => {
+                if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid FEN string",
+                    ));
+                }
+                Ok(format!("position fen {}", fen))
+            }
+            EnginePosition::StartposMoves(moves) => {
+                if moves.is_empty() {
+                    return Ok("position startpos".to_string());
+                }
+                for mv in moves {
+                    if !(4..=5).contains(&mv.len()) || !mv.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid UCI move in history",
+                        ));
+                    }
+                }
+                Ok(format!("position startpos moves {}", moves.join(" ")))
+            }
+        }
+    }
+}
+
 /// Wrapper around a local Stockfish UCI child process.
 pub struct StockfishEngine {
     child: Child,
@@ -344,6 +381,7 @@ impl StockfishEngine {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn analyze_multipv_movetime(
         &mut self,
         fen: &str,
@@ -351,8 +389,23 @@ impl StockfishEngine {
         multipv: u8,
         stop_flag: Option<&AtomicBool>,
     ) -> io::Result<Vec<CandidateLine>> {
+        self.analyze_multipv_position_movetime(
+            &EnginePosition::Fen(fen.to_string()),
+            movetime_ms,
+            multipv,
+            stop_flag,
+        )
+    }
+
+    pub fn analyze_multipv_position_movetime(
+        &mut self,
+        pos: &EnginePosition,
+        movetime_ms: u64,
+        multipv: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<Vec<CandidateLine>> {
         self.analyze_multipv_with_go(
-            fen,
+            pos,
             &format!("go movetime {}", movetime_ms.max(10)),
             multipv,
             stop_flag,
@@ -365,7 +418,12 @@ impl StockfishEngine {
         depth: u8,
         multipv: u8,
     ) -> io::Result<Vec<CandidateLine>> {
-        self.analyze_multipv_with_go(fen, &format!("go depth {}", depth), multipv, None)
+        self.analyze_multipv_with_go(
+            &EnginePosition::Fen(fen.to_string()),
+            &format!("go depth {}", depth),
+            multipv,
+            None,
+        )
     }
 
     pub fn analyze_multipv_depth_cancellable(
@@ -375,26 +433,25 @@ impl StockfishEngine {
         multipv: u8,
         stop_flag: Option<&AtomicBool>,
     ) -> io::Result<Vec<CandidateLine>> {
-        self.analyze_multipv_with_go(fen, &format!("go depth {}", depth), multipv, stop_flag)
+        self.analyze_multipv_with_go(
+            &EnginePosition::Fen(fen.to_string()),
+            &format!("go depth {}", depth),
+            multipv,
+            stop_flag,
+        )
     }
 
     fn analyze_multipv_with_go(
         &mut self,
-        fen: &str,
+        pos: &EnginePosition,
         go_cmd: &str,
         multipv: u8,
         stop_flag: Option<&AtomicBool>,
     ) -> io::Result<Vec<CandidateLine>> {
-        if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid FEN string",
-            ));
-        }
-
+        let pos_cmd = pos.to_uci_command()?;
         let target_pv = multipv.clamp(1, 6);
         self.set_multipv(target_pv)?;
-        self.send_command(&format!("position fen {}", fen))?;
+        self.send_command(&pos_cmd)?;
         self.send_command(go_cmd)?;
 
         let mut lines_by_rank: Vec<Option<CandidateLine>> = vec![None; target_pv as usize];
@@ -452,19 +509,25 @@ impl StockfishEngine {
     }
 
     pub fn analyze_fen(&mut self, fen: &str) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, "go movetime 500", None, |_, _, _| {})
+        self.analyze_with_go(
+            &EnginePosition::Fen(fen.to_string()),
+            "go movetime 500",
+            None,
+            |_, _, _| {},
+        )
     }
 
     #[allow(dead_code)]
     pub fn analyze_fen_movetime(&mut self, fen: &str, movetime_ms: u64) -> io::Result<AnalysisResult> {
         self.analyze_with_go(
-            fen,
+            &EnginePosition::Fen(fen.to_string()),
             &format!("go movetime {}", movetime_ms.max(10)),
             None,
             |_, _, _| {},
         )
     }
 
+    #[allow(dead_code)]
     pub fn analyze_fen_movetime_streaming<F>(
         &mut self,
         fen: &str,
@@ -475,8 +538,26 @@ impl StockfishEngine {
     where
         F: FnMut(u16, &str, Option<EvalScore>),
     {
+        self.analyze_position_movetime_streaming(
+            &EnginePosition::Fen(fen.to_string()),
+            movetime_ms,
+            stop_flag,
+            on_pv,
+        )
+    }
+
+    pub fn analyze_position_movetime_streaming<F>(
+        &mut self,
+        pos: &EnginePosition,
+        movetime_ms: u64,
+        stop_flag: Option<&AtomicBool>,
+        on_pv: F,
+    ) -> io::Result<AnalysisResult>
+    where
+        F: FnMut(u16, &str, Option<EvalScore>),
+    {
         self.analyze_with_go(
-            fen,
+            pos,
             &format!("go movetime {}", movetime_ms.max(10)),
             stop_flag,
             on_pv,
@@ -484,7 +565,12 @@ impl StockfishEngine {
     }
 
     pub fn analyze_fen_depth(&mut self, fen: &str, depth: u8) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, &format!("go depth {}", depth), None, |_, _, _| {})
+        self.analyze_with_go(
+            &EnginePosition::Fen(fen.to_string()),
+            &format!("go depth {}", depth),
+            None,
+            |_, _, _| {},
+        )
     }
 
     pub fn analyze_fen_depth_cancellable(
@@ -493,12 +579,17 @@ impl StockfishEngine {
         depth: u8,
         stop_flag: Option<&AtomicBool>,
     ) -> io::Result<AnalysisResult> {
-        self.analyze_with_go(fen, &format!("go depth {}", depth), stop_flag, |_, _, _| {})
+        self.analyze_with_go(
+            &EnginePosition::Fen(fen.to_string()),
+            &format!("go depth {}", depth),
+            stop_flag,
+            |_, _, _| {},
+        )
     }
 
     fn analyze_with_go<F>(
         &mut self,
-        fen: &str,
+        pos: &EnginePosition,
         go_cmd: &str,
         stop_flag: Option<&AtomicBool>,
         mut on_pv: F,
@@ -506,14 +597,9 @@ impl StockfishEngine {
     where
         F: FnMut(u16, &str, Option<EvalScore>),
     {
-        if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid FEN string",
-            ));
-        }
+        let pos_cmd = pos.to_uci_command()?;
         self.set_multipv(1)?;
-        self.send_command(&format!("position fen {}", fen))?;
+        self.send_command(&pos_cmd)?;
         self.send_command(go_cmd)?;
 
         let mut evaluation: Option<EvalScore> = None;
@@ -803,5 +889,26 @@ mod tests {
 
         let bound = "info depth 14 multipv 1 score cp 40 upperbound pv e2e4";
         assert!(parse_info_line_multipv(bound).is_none());
+    }
+
+    #[test]
+    fn test_engine_position_uci_commands() {
+        assert_eq!(
+            EnginePosition::StartposMoves(vec![]).to_uci_command().unwrap(),
+            "position startpos"
+        );
+        assert_eq!(
+            EnginePosition::StartposMoves(vec!["e2e4".into(), "e7e5".into()])
+                .to_uci_command()
+                .unwrap(),
+            "position startpos moves e2e4 e7e5"
+        );
+        assert_eq!(
+            EnginePosition::Fen("8/8/8/8/8/8/4K3/4k3 w - - 0 1".into())
+                .to_uci_command()
+                .unwrap(),
+            "position fen 8/8/8/8/8/8/4K3/4k3 w - - 0 1"
+        );
+        assert!(EnginePosition::StartposMoves(vec!["bad move".into()]).to_uci_command().is_err());
     }
 }

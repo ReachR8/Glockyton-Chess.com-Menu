@@ -8,6 +8,7 @@ mod human;
 mod license;
 mod openings;
 mod themes;
+mod ui_widgets;
 mod vault;
 mod vision;
 

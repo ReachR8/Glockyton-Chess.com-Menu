@@ -6,9 +6,10 @@ use crate::explain::{self, MoveExplanation};
 use crate::human::{self, HumanPlayConfig, TempoPreset};
 use crate::license::{self, LicenseError, LicenseSession, SavedSession};
 use crate::openings::{
-    self, OPENING_NONE_ID, OpeningPrefs, OpeningSide, RuntimeOpening, engine_best_opening,
+    self, OpeningPrefs, OpeningSide, RuntimeOpening, engine_best_opening,
 };
 use crate::themes::{AppPreferences, ArrowShape, HighlightStyle, ThemePalette, ThemePreset};
+use crate::ui_widgets::{self, IconKind, UiPalette};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
     TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
@@ -35,11 +36,18 @@ const MIN_MOVETIME_MS: u16 = 15;
 const LICENSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveDrawer {
-    None,
+enum MainTab {
     Play,
-    Themes,
     Openings,
+    Themes,
+    Account,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickTempo {
+    Bullet,
+    Blitz,
+    Rapid,
 }
 
 struct LicenseCheckResult {
@@ -85,7 +93,7 @@ pub struct ChessCoachApp {
     movetime_shared: Arc<AtomicU16>,
     prefs: AppPreferences,
     prefs_shared: Arc<Mutex<AppPreferences>>,
-    active_drawer: ActiveDrawer,
+    active_tab: MainTab,
     opening_prefs: OpeningPrefs,
     opening_shared: Arc<Mutex<OpeningRuntimeConfig>>,
     paid_openings: Vec<RuntimeOpening>,
@@ -94,7 +102,6 @@ pub struct ChessCoachApp {
     config: VisionConfig,
     watching: bool,
     show_overlay: bool,
-    show_bounds: bool,
     overlay_excluded_from_capture: bool,
     calibrating: bool,
     snip_backdrop: Option<SnipBackdrop>,
@@ -194,7 +201,7 @@ impl Default for ChessCoachApp {
             movetime_shared: Arc::new(AtomicU16::new(initial_movetime)),
             prefs,
             prefs_shared,
-            active_drawer: ActiveDrawer::None,
+            active_tab: MainTab::Play,
             opening_prefs,
             opening_shared,
             paid_openings,
@@ -203,7 +210,6 @@ impl Default for ChessCoachApp {
             config,
             watching: false,
             show_overlay: false,
-            show_bounds: false,
             overlay_excluded_from_capture: false,
             calibrating: false,
             snip_backdrop: None,
@@ -348,9 +354,6 @@ impl ChessCoachApp {
             }
         }
         if !is_paid {
-            if self.active_drawer == ActiveDrawer::Openings {
-                self.active_drawer = ActiveDrawer::None;
-            }
             self.paid_openings = vec![engine_best_opening()];
         }
         if self.elo > session.max_elo {
@@ -388,7 +391,7 @@ impl ChessCoachApp {
     fn lock_session(&mut self, reason: String, clear_saved: bool) {
         self.stop_watching();
         self.calibrating = false;
-        self.active_drawer = ActiveDrawer::None;
+        self.active_tab = MainTab::Play;
         self.paid_openings = vec![engine_best_opening()];
         if let Ok(mut guard) = self.opening_shared.lock() {
             guard.allow_openings = false;
@@ -1414,8 +1417,11 @@ impl eframe::App for ChessCoachApp {
             }
         }
 
+        let ui_pal = UiPalette::from_theme(self.prefs.active_palette());
         let panel_frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(12, 14, 18))
+            .fill(Color32::from_rgb(10, 7, 10))
+            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)))
+            .corner_radius(CornerRadius::same(14))
             .inner_margin(egui::Margin::same(12));
 
         egui::CentralPanel::default().frame(panel_frame).show(ui, |ui| {
@@ -1433,723 +1439,438 @@ impl eframe::App for ChessCoachApp {
                     let pad = (1.0 - h) * 0.15;
                     Rect::from_min_max(Pos2::new(0.0, pad), Pos2::new(1.0, (pad + h).min(1.0)))
                 };
-                ui.painter()
-                    .image(tex.id(), full_rect, uv, Color32::WHITE);
+                ui.painter().image(tex.id(), full_rect, uv, Color32::WHITE);
                 ui.painter().rect_filled(
                     full_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(10, 12, 16, 70),
+                    CornerRadius::same(14),
+                    Color32::from_rgba_unmultiplied(10, 7, 10, 88),
+                );
+            }
+            // Subtle atmospheric theme glow in top-left corner
+            ui.painter().circle_filled(
+                Pos2::new(full_rect.left() + 45.0, full_rect.top() + 30.0),
+                170.0,
+                Color32::from_rgba_unmultiplied(
+                    ui_pal.accent.r(),
+                    ui_pal.accent.g(),
+                    ui_pal.accent.b(),
+                    22,
+                ),
+            );
+
+            // Custom draggable titlebar (42px)
+            let (title_rect, title_resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 36.0),
+                egui::Sense::click_and_drag(),
+            );
+            let min_btn_rect = Rect::from_center_size(
+                Pos2::new(title_rect.right() - 48.0, title_rect.center().y),
+                Vec2::new(28.0, 28.0),
+            );
+            let close_btn_rect = Rect::from_center_size(
+                Pos2::new(title_rect.right() - 16.0, title_rect.center().y),
+                Vec2::new(28.0, 28.0),
+            );
+            let min_resp = ui.interact(min_btn_rect, ui.scope_id().with("tb_min"), egui::Sense::click());
+            let close_resp =
+                ui.interact(close_btn_rect, ui.scope_id().with("tb_close"), egui::Sense::click());
+
+            if title_resp.drag_started() && !min_resp.hovered() && !close_resp.hovered() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            // AppLogo badge + Title
+            let logo_rect = Rect::from_center_size(
+                Pos2::new(title_rect.left() + 14.0, title_rect.center().y),
+                Vec2::new(28.0, 28.0),
+            );
+            ui.painter()
+                .rect_filled(logo_rect, CornerRadius::same(8), ui_pal.accent);
+            ui.painter().rect_stroke(
+                logo_rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 75)),
+                egui::StrokeKind::Inside,
+            );
+            ui_widgets::draw_icon(
+                ui.painter(),
+                logo_rect.center(),
+                17.0,
+                IconKind::AppLogo,
+                Color32::WHITE,
+            );
+
+            ui.painter().text(
+                Pos2::new(title_rect.left() + 36.0, title_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Glockyton",
+                FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+
+            if self.license_session.is_some() {
+                let (dot_col, dot_txt) = if self.watching {
+                    (Color32::from_rgb(72, 219, 132), "LIVE")
+                } else {
+                    (Color32::from_rgb(155, 160, 175), "IDLE")
+                };
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(title_rect.left() + 140.0, title_rect.center().y),
+                    Vec2::new(46.0, 18.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(9),
+                    Color32::from_rgba_unmultiplied(12, 10, 14, 170),
+                );
+                ui.painter().circle_filled(
+                    Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y),
+                    3.0,
+                    dot_col,
+                );
+                ui.painter().text(
+                    Pos2::new(pill_rect.left() + 17.0, pill_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    dot_txt,
+                    FontId::proportional(9.5),
+                    dot_col,
                 );
             }
 
-            let Some(session) = self.license_session.clone() else {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 165))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Glockyton External Chess.com")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(242, 245, 250)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new("LOCKED")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(248, 113, 113)),
-                                );
-                            });
-                        });
-                    });
+            for (btn_rect, resp, icon) in [
+                (min_btn_rect, &min_resp, IconKind::Minimize),
+                (close_btn_rect, &close_resp, IconKind::Close),
+            ] {
+                let bg = if resp.hovered() {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                } else {
+                    Color32::from_rgba_unmultiplied(14, 12, 18, 175)
+                };
+                ui.painter().rect_filled(btn_rect, CornerRadius::same(8), bg);
+                ui.painter().rect_stroke(
+                    btn_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                    egui::StrokeKind::Inside,
+                );
+                ui_widgets::draw_icon(
+                    ui.painter(),
+                    btn_rect.center(),
+                    11.0,
+                    icon,
+                    Color32::from_rgb(225, 228, 236),
+                );
+            }
+            if min_resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if close_resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
 
-                let spacer = (ui.available_height() - 220.0).max(8.0);
+            ui.add_space(6.0);
+
+            let Some(session) = self.license_session.clone() else {
+                // Leave upper ~45% open so background art shines through
+                let spacer = (ui.available_height() - 236.0).max(16.0);
                 ui.add_space(spacer);
 
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 195))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Account Sign In")
-                                .size(13.5)
-                                .strong()
-                                .color(Color32::from_rgb(242, 245, 250)),
-                        );
-                        ui.add_space(3.0);
-                        ui.label(
-                            egui::RichText::new("Register & activate your key at glockyton.cc")
-                                .size(11.0)
-                                .color(Color32::from_rgb(165, 175, 190)),
-                        );
-                        ui.add_space(6.0);
-                        ui.add_enabled(
-                            !self.license_checking,
-                            egui::TextEdit::singleline(&mut self.username_input)
-                                .hint_text("Username")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(5.0);
-                        let pw_resp = ui.add_enabled(
-                            !self.license_checking,
-                            egui::TextEdit::singleline(&mut self.password_input)
-                                .password(true)
-                                .hint_text("Password")
-                                .desired_width(f32::INFINITY),
-                        );
-                        let enter_pressed =
-                            pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(14), |ui| {
+                    ui.label(
+                        egui::RichText::new("Sign In")
+                            .size(16.0)
+                            .strong()
+                            .color(ui_pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new("Register & activate your key at glockyton.cc")
+                            .size(11.5)
+                            .color(ui_pal.muted),
+                    );
+                    ui.add_space(10.0);
+                    ui_widgets::styled_text_input(
+                        ui,
+                        &mut self.username_input,
+                        "Username",
+                        false,
+                        !self.license_checking,
+                        f32::INFINITY,
+                    );
+                    ui.add_space(7.0);
+                    let pw_resp = ui_widgets::styled_text_input(
+                        ui,
+                        &mut self.password_input,
+                        "Password",
+                        true,
+                        !self.license_checking,
+                        f32::INFINITY,
+                    );
+                    let enter_pressed =
+                        pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
+                    ui.add_space(10.0);
+                    let btn_text = if self.license_checking {
+                        "Signing In..."
+                    } else {
+                        "Sign In"
+                    };
+                    if (ui_widgets::gradient_action_button(
+                        ui,
+                        btn_text,
+                        ui_pal.accent,
+                        !self.license_checking,
+                    )
+                    .clicked()
+                        || enter_pressed)
+                        && !self.license_checking
+                    {
+                        let u = self.username_input.trim().to_string();
+                        let p = std::mem::take(&mut self.password_input);
+                        self.begin_account_login(&ctx, u, p);
+                    }
+
+                    if !self.license_status.is_empty() {
                         ui.add_space(8.0);
-                        let btn_text = if self.license_checking {
-                            "Signing In..."
-                        } else {
-                            "Sign In"
-                        };
-                        let activate_btn = egui::Button::new(
-                            egui::RichText::new(btn_text)
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(20, 184, 166, 235))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(ui.available_width(), 30.0));
-
-                        if (ui.add_enabled(!self.license_checking, activate_btn).clicked()
-                            || enter_pressed)
-                            && !self.license_checking
-                        {
-                            let u = self.username_input.trim().to_string();
-                            let p = std::mem::take(&mut self.password_input);
-                            self.begin_account_login(&ctx, u, p);
-                        }
-
-                        if !self.license_status.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(&self.license_status)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(251, 191, 36)),
-                            );
-                        }
-                    });
+                        ui.label(
+                            egui::RichText::new(&self.license_status)
+                                .size(11.5)
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+                });
                 return;
             };
 
-            // Slim top header bar
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 165))
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Glockyton External Chess.com")
-                                .size(14.0)
-                                .strong()
-                                .color(Color32::from_rgb(242, 245, 250)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Sign Out").on_hover_text("Sign out of account").clicked() {
-                                self.lock_session("Signed out.".to_string(), true);
-                            }
-                            let (status_tag, tag_color) = if self.watching {
-                                ("LIVE", Color32::from_rgb(72, 219, 132))
-                            } else {
-                                ("IDLE", Color32::from_rgb(155, 165, 180))
-                            };
-                            ui.label(
-                                egui::RichText::new(status_tag)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(tag_color),
-                            );
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        let tier_color = if session.tier == "lite_1d" {
-                            Color32::from_rgb(251, 191, 36)
-                        } else {
-                            Color32::from_rgb(45, 212, 191)
-                        };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {} · {}",
-                                session.username,
-                                session.tier_label,
-                                session.remaining_label()
-                            ))
-                            .size(10.5)
-                            .color(tier_color),
-                        );
-                    });
-                });
-
             let is_paid_tier = session.tier != "lite_1d";
 
-            if self.active_drawer == ActiveDrawer::Openings && is_paid_tier {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 225))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
+            // 4-tab rounded glass navigation bar
+            ui_widgets::nav_tab_bar(
+                ui,
+                &[
+                    (MainTab::Play, IconKind::Play, "Play"),
+                    (MainTab::Openings, IconKind::Openings, "Book"),
+                    (MainTab::Themes, IconKind::Themes, "Themes"),
+                    (MainTab::Account, IconKind::Account, "Account"),
+                ],
+                &mut self.active_tab,
+                &ui_pal,
+            );
+            ui.add_space(8.0);
+
+            match self.active_tab {
+                MainTab::Play => {
+                    // 1. Hero ELO Card
+                    ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Opening Book Search")
-                                    .size(13.0)
+                                egui::RichText::new("ELO")
+                                    .size(11.5)
                                     .strong()
-                                    .color(Color32::from_rgb(45, 212, 191)),
+                                    .color(ui_pal.muted),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Close").clicked() {
-                                    self.active_drawer = ActiveDrawer::None;
-                                }
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.opening_search_query)
-                                    .hint_text("Search opening, ECO (B12), or moves...")
-                                    .desired_width(ui.available_width() - 48.0),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !self.opening_search_query.is_empty(),
-                                    egui::Button::new("Clear"),
-                                )
-                                .clicked()
-                            {
-                                self.opening_search_query.clear();
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.opening_side_filter, None, "All");
-                            ui.selectable_value(
-                                &mut self.opening_side_filter,
-                                Some(PlayerColor::White),
-                                "White",
-                            );
-                            ui.selectable_value(
-                                &mut self.opening_side_filter,
-                                Some(PlayerColor::Black),
-                                "Black",
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let matches = openings::search_openings(
-                                    &self.paid_openings,
-                                    &self.opening_search_query,
-                                    self.opening_side_filter,
-                                );
+                                let mode_lbl = if self.prefs.human_play {
+                                    format!("Human · {} max", session.max_elo)
+                                } else {
+                                    format!("{} · {} max", session.tier_label, session.max_elo)
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!("{} found", matches.len()))
+                                    egui::RichText::new(mode_lbl)
                                         .size(10.5)
-                                        .color(Color32::from_rgb(150, 160, 175)),
+                                        .color(ui_pal.muted),
                                 );
                             });
                         });
 
-                        ui.add_space(4.0);
-                        let matches: Vec<RuntimeOpening> = openings::search_openings(
-                            &self.paid_openings,
-                            &self.opening_search_query,
-                            self.opening_side_filter,
-                        )
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                        egui::ScrollArea::vertical()
-                            .max_height(155.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if matches.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("No matching openings found.")
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(155, 165, 180)),
-                                    );
-                                }
-                                for spec in matches {
-                                    let is_selected = match spec.side {
-                                        OpeningSide::White => {
-                                            self.opening_prefs.white_opening_id == spec.id
-                                        }
-                                        OpeningSide::Black => {
-                                            self.opening_prefs.black_opening_id == spec.id
-                                        }
-                                        OpeningSide::Both => {
-                                            self.opening_prefs.id_for(self.config.player_color)
-                                                == spec.id
-                                        }
-                                    };
-                                    let stroke_color = if is_selected {
-                                        Color32::from_rgb(45, 212, 191)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                                    };
-                                    let fill_color = if is_selected {
-                                        Color32::from_rgba_unmultiplied(20, 72, 68, 170)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(20, 25, 34, 185)
-                                    };
-
-                                    let resp = egui::Frame::NONE
-                                        .fill(fill_color)
-                                        .stroke(Stroke::new(1.0, stroke_color))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(egui::Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                let (side_txt, side_col) = match spec.side {
-                                                    OpeningSide::White => (
-                                                        "W",
-                                                        Color32::from_rgb(235, 240, 248),
-                                                    ),
-                                                    OpeningSide::Black => (
-                                                        "B",
-                                                        Color32::from_rgb(160, 172, 190),
-                                                    ),
-                                                    OpeningSide::Both => (
-                                                        "ANY",
-                                                        Color32::from_rgb(45, 212, 191),
-                                                    ),
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(format!("[{}]", side_txt))
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(side_col),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(&spec.name)
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(240, 244, 250)),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if is_selected {
-                                                            ui.label(
-                                                                egui::RichText::new("ACTIVE")
-                                                                    .size(10.0)
-                                                                    .strong()
-                                                                    .color(Color32::from_rgb(
-                                                                        45, 212, 191,
-                                                                    )),
-                                                            );
-                                                        }
-                                                        ui.label(
-                                                            egui::RichText::new(&spec.eco)
-                                                                .size(10.5)
-                                                                .color(Color32::from_rgb(
-                                                                    150, 165, 185,
-                                                                )),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            ui.label(
-                                                egui::RichText::new(&spec.line)
-                                                    .size(10.5)
-                                                    .color(Color32::from_rgb(165, 175, 190)),
-                                            );
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click());
-
-                                    if resp.clicked() {
-                                        let target_color = match spec.side {
-                                            OpeningSide::White => PlayerColor::White,
-                                            OpeningSide::Black => PlayerColor::Black,
-                                            OpeningSide::Both => self.config.player_color,
-                                        };
-                                        self.opening_prefs.set_for(target_color, &spec.id);
-                                        self.opening_prefs.save();
-                                        self.sync_opening_runtime(true);
-                                        if let Ok(mut st) = self.overlay_state.lock() {
-                                            let side_name = match target_color {
-                                                PlayerColor::White => "White",
-                                                PlayerColor::Black => "Black",
-                                            };
-                                            st.status = format!(
-                                                "{} opening: {}",
-                                                side_name, spec.name
-                                            );
-                                        }
-                                        self.active_drawer = ActiveDrawer::None;
-                                    }
-                                    ui.add_space(4.0);
-                                }
-                            });
-                    });
-                ui.add_space(6.0);
-            } else if self.active_drawer == ActiveDrawer::Play {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 228))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("Play & Assist Settings")
-                                    .size(13.0)
+                                egui::RichText::new(format!("{}", self.elo))
+                                    .size(40.0)
                                     .strong()
-                                    .color(Color32::from_rgb(45, 212, 191)),
+                                    .color(Color32::WHITE),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Close").clicked() {
-                                    self.active_drawer = ActiveDrawer::None;
-                                }
-                            });
                         });
-                        ui.add_space(4.0);
-                        let mut changed = false;
-                        changed |= ui
-                            .checkbox(&mut self.prefs.human_play, "Human-Like Play")
-                            .on_hover_text("Mirrors real human move choices for your Elo (500-3190)")
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.prefs.blunder_protection, "Blunder Protection")
-                            .on_hover_text("Filters out obvious blunders & hanging pieces at your rating")
-                            .changed();
-                        ui.horizontal(|ui| {
-                            changed |= ui
-                                .checkbox(&mut self.prefs.smart_timing, "Smart Timing")
-                                .on_hover_text("Varies think delay by position complexity")
-                                .changed();
-                            if self.prefs.smart_timing {
-                                for tempo in [
-                                    TempoPreset::Bullet,
-                                    TempoPreset::Blitz,
-                                    TempoPreset::Rapid,
-                                    TempoPreset::Natural,
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.prefs.tempo,
-                                            tempo,
-                                            tempo.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        });
-                        changed |= ui
-                            .checkbox(&mut self.prefs.explain_mode, "Explain Mode (Hover Arrow)")
-                            .on_hover_text("Hover over any move arrow to see why it is played")
-                            .changed();
-                        ui.horizontal(|ui| {
-                            changed |= ui.checkbox(&mut self.prefs.show_eval_bar, "Eval Bar").changed();
-                            let ratings_resp = ui.add_enabled(
-                                is_paid_tier,
-                                egui::Checkbox::new(
-                                    &mut self.prefs.move_ratings_enabled,
-                                    "Move Ratings",
-                                ),
-                            );
-                            if !is_paid_tier {
-                                ratings_resp.on_disabled_hover_text("Paid tier required (Brilliant to Blunder)");
-                            } else if ratings_resp.changed() {
-                                changed = true;
-                            }
-                            let multi_resp = ui.add_enabled(
-                                is_paid_tier,
-                                egui::Checkbox::new(
-                                    &mut self.prefs.show_multi_arrows,
-                                    "Multi-Arrows",
-                                ),
-                            );
-                            if !is_paid_tier {
-                                multi_resp.on_disabled_hover_text("Paid tier required");
-                            } else if multi_resp.changed() {
-                                changed = true;
-                            }
-                        });
-                        if changed {
-                            self.sync_prefs(true);
-                        }
-                    });
-                ui.add_space(6.0);
-            } else if self.active_drawer == ActiveDrawer::Themes {
-                ui.add_space(6.0);
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 228))
-                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 212, 191, 90)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Overlay Themes & Arrows")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(45, 212, 191)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Close").clicked() {
-                                    self.active_drawer = ActiveDrawer::None;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        let mut changed = false;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Color:");
-                            for p in ThemePreset::ALL {
-                                if ui
-                                    .selectable_value(&mut self.prefs.theme_preset, p, p.label())
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Arrow:");
-                            for s in ArrowShape::ALL {
-                                if ui
-                                    .selectable_value(&mut self.prefs.arrow_shape, s, s.label())
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Square:");
-                            for h in HighlightStyle::ALL {
-                                if ui
-                                    .selectable_value(&mut self.prefs.highlight_style, h, h.label())
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Effects:");
-                            changed |= ui.checkbox(&mut self.prefs.effect_glow, "Glow").changed();
-                            changed |= ui.checkbox(&mut self.prefs.effect_pulse, "Pulse").changed();
-                            changed |= ui.checkbox(&mut self.prefs.effect_shadow, "Shadow").changed();
-                        });
-                        if self.prefs.theme_preset == ThemePreset::Custom {
-                            ui.horizontal(|ui| {
-                                ui.label("Primary");
-                                let mut c1 = Color32::from_rgba_unmultiplied(
-                                    self.prefs.custom_primary[0],
-                                    self.prefs.custom_primary[1],
-                                    self.prefs.custom_primary[2],
-                                    self.prefs.custom_primary[3],
-                                );
-                                if ui.color_edit_button_srgba(&mut c1).changed() {
-                                    self.prefs.custom_primary = c1.to_array();
-                                    changed = true;
-                                }
-                                ui.label("Alt");
-                                let mut c2 = Color32::from_rgba_unmultiplied(
-                                    self.prefs.custom_secondary[0],
-                                    self.prefs.custom_secondary[1],
-                                    self.prefs.custom_secondary[2],
-                                    self.prefs.custom_secondary[3],
-                                );
-                                if ui.color_edit_button_srgba(&mut c2).changed() {
-                                    self.prefs.custom_secondary = c2.to_array();
-                                    changed = true;
-                                }
-                                ui.label("Square");
-                                let mut c3 = Color32::from_rgba_unmultiplied(
-                                    self.prefs.custom_highlight[0],
-                                    self.prefs.custom_highlight[1],
-                                    self.prefs.custom_highlight[2],
-                                    self.prefs.custom_highlight[3],
-                                );
-                                if ui.color_edit_button_srgba(&mut c3).changed() {
-                                    self.prefs.custom_highlight = c3.to_array();
-                                    changed = true;
-                                }
-                            });
-                        }
-                        if changed {
-                            self.sync_prefs(true);
-                        }
-                    });
-                ui.add_space(6.0);
-            } else {
-                // Leave open space above the bottom control dock so background art stays prominent
-                let dock_height = if self.show_bounds { 300.0 } else { 268.0 };
-                let spacer = (ui.available_height() - dock_height).max(8.0);
-                ui.add_space(spacer);
-            }
 
-            // Streamlined bottom control dock
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(12, 15, 21, 185))
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Elo");
-                        if ui
-                            .add(egui::Slider::new(&mut self.elo, MIN_USER_ELO..=session.max_elo))
-                            .changed()
-                        {
+                        if ui_widgets::elo_gradient_slider(
+                            ui,
+                            &mut self.elo,
+                            MIN_USER_ELO,
+                            session.max_elo,
+                            &ui_pal,
+                        ) {
                             self.elo_shared.store(self.elo, Ordering::Relaxed);
                             self.sync_prefs(true);
                         }
-                        if self.prefs.human_play {
-                            ui.label(
-                                egui::RichText::new("Human")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(45, 212, 191)),
-                            );
-                        }
-                    });
 
-                    ui.horizontal(|ui| {
-                        ui.label("Think ms");
-                        if ui
-                            .add(egui::Slider::new(
-                                &mut self.movetime_ms,
-                                MIN_MOVETIME_MS..=session.max_movetime_ms,
-                            ))
-                            .changed()
-                        {
+                        ui.add_space(6.0);
+                        let mut qt = if self.movetime_ms <= 60 {
+                            QuickTempo::Bullet
+                        } else if self.movetime_ms <= 250 {
+                            QuickTempo::Blitz
+                        } else {
+                            QuickTempo::Rapid
+                        };
+                        if ui_widgets::segmented_pills(
+                            ui,
+                            &[
+                                (QuickTempo::Bullet, "Bullet"),
+                                (QuickTempo::Blitz, "Blitz"),
+                                (QuickTempo::Rapid, "Rapid"),
+                            ],
+                            &mut qt,
+                            &ui_pal,
+                            32.0,
+                        ) {
+                            let (ms, tempo) = match qt {
+                                QuickTempo::Bullet => (35u16, TempoPreset::Bullet),
+                                QuickTempo::Blitz => (100u16, TempoPreset::Blitz),
+                                QuickTempo::Rapid => {
+                                    (500u16.min(session.max_movetime_ms), TempoPreset::Rapid)
+                                }
+                            };
+                            self.movetime_ms = ms.min(session.max_movetime_ms);
                             self.movetime_shared
                                 .store(self.movetime_ms, Ordering::Relaxed);
+                            self.prefs.tempo = tempo;
                             self.sync_prefs(true);
                         }
                     });
 
-                    ui.horizontal(|ui| {
-                        for (label, ms) in [
-                            ("Bullet", 35u16),
-                            ("Blitz", 100u16),
-                            ("Rapid", 500u16),
-                            ("1s", 1000u16),
-                            ("3s", 3000u16),
-                        ] {
-                            let allowed = ms <= session.max_movetime_ms;
-                            let selected = self.movetime_ms == ms;
-                            let resp = ui.add_enabled(
-                                allowed,
-                                egui::Button::selectable(selected, label),
-                            );
-                            if !allowed {
-                                resp.on_disabled_hover_text("Paid tier required");
-                            } else if resp.clicked() {
-                                self.movetime_ms = ms;
-                                self.movetime_shared.store(ms, Ordering::Relaxed);
-                                self.sync_prefs(true);
-                            }
-                        }
-                    });
+                    ui.add_space(8.0);
 
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        let mut changed = false;
-                        changed |= ui
-                            .selectable_value(&mut self.config.player_color, PlayerColor::White, "White")
-                            .changed();
-                        changed |= ui
-                            .selectable_value(&mut self.config.player_color, PlayerColor::Black, "Black")
-                            .changed();
-                        if changed {
-                            let _ = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.show_overlay, "Overlay");
-                        let play_on = self.active_drawer == ActiveDrawer::Play;
-                        if ui.selectable_label(play_on, "Play").clicked() {
-                            self.active_drawer = if play_on {
-                                ActiveDrawer::None
-                            } else {
-                                ActiveDrawer::Play
-                            };
-                        }
-                        let theme_on = self.active_drawer == ActiveDrawer::Themes;
-                        if ui.selectable_label(theme_on, "Themes").clicked() {
-                            self.active_drawer = if theme_on {
-                                ActiveDrawer::None
-                            } else {
-                                ActiveDrawer::Themes
-                            };
-                        }
-                    });
-
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Opening");
-                        if is_paid_tier {
-                            let active_id = self.opening_prefs.id_for(self.config.player_color);
-                            let label = openings::find_opening(&self.paid_openings, active_id)
-                                .map(|o| {
-                                    if o.id == OPENING_NONE_ID {
-                                        o.name.clone()
-                                    } else {
-                                        format!("{} ({})", o.name, o.eco)
+                    // 2. Toggle List Card (scrollable if window height is tight)
+                    let bottom_reserve = 118.0;
+                    let list_max_h = (ui.available_height() - bottom_reserve).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(list_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui_widgets::glass_card(
+                                ui,
+                                &ui_pal,
+                                14,
+                                egui::Margin::symmetric(6, 4),
+                                |ui| {
+                                    let mut changed = false;
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Human,
+                                        "Human-Like Play",
+                                        false,
+                                        &mut self.prefs.human_play,
+                                        "Mirrors real human move choices at your Elo",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Target,
+                                        "Move Overlay",
+                                        false,
+                                        &mut self.show_overlay,
+                                        "Show arrow & highlight overlay on your board",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Shield,
+                                        "Blunder Protection",
+                                        false,
+                                        &mut self.prefs.blunder_protection,
+                                        "Filters out obvious blunders at your rating",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Clock,
+                                        "Smart Move Timing",
+                                        false,
+                                        &mut self.prefs.smart_timing,
+                                        "Varies think delay by position complexity",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Explain,
+                                        "Explain Mode",
+                                        false,
+                                        &mut self.prefs.explain_mode,
+                                        "Hover any move arrow to see why it is played",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::EvalBar,
+                                        "Eval Bar",
+                                        false,
+                                        &mut self.prefs.show_eval_bar,
+                                        "Show live advantage bar alongside the board",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Star,
+                                        "Move Ratings",
+                                        !is_paid_tier,
+                                        &mut self.prefs.move_ratings_enabled,
+                                        "Paid: rates your moves from Brilliant to Blunder",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::MultiArrows,
+                                        "Multi-Move Arrows",
+                                        !is_paid_tier,
+                                        &mut self.prefs.show_multi_arrows,
+                                        "Paid: display top 2-3 candidate lines",
+                                        &ui_pal,
+                                    );
+                                    if changed {
+                                        self.sync_prefs(true);
                                     }
-                                })
-                                .unwrap_or_else(|| "Engine Best (No Book)".to_string());
-                            let book_on = self.active_drawer == ActiveDrawer::Openings;
-                            if ui
-                                .selectable_label(book_on, label)
-                                .on_hover_text("Click to search & choose openings")
-                                .clicked()
-                            {
-                                self.active_drawer = if book_on {
-                                    ActiveDrawer::None
-                                } else {
-                                    ActiveDrawer::Openings
-                                };
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .button(if book_on { "Hide" } else { "Search" })
-                                    .clicked()
-                                {
-                                    self.active_drawer = if book_on {
-                                        ActiveDrawer::None
-                                    } else {
-                                        ActiveDrawer::Openings
-                                    };
-                                }
-                            });
-                        } else {
-                            let locked_btn = ui.add_enabled(
-                                false,
-                                egui::Button::new("Engine Best (Paid Only)"),
+                                },
                             );
-                            locked_btn.on_disabled_hover_text("Paid tier required");
-                        }
-                    });
+                        });
 
-                    ui.add_space(4.0);
+                    // 3. Compact Action Bar pinned cleanly at bottom
+                    let spacer = (ui.available_height() - 108.0).max(6.0);
+                    ui.add_space(spacer);
+
                     ui.horizontal(|ui| {
-                        let auto_resp = ui.add_enabled(
+                        let side_w = (ui.available_width() * 0.54).round();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(side_w, 30.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let mut color = self.config.player_color;
+                                if ui_widgets::segmented_pills(
+                                    ui,
+                                    &[
+                                        (PlayerColor::White, "White"),
+                                        (PlayerColor::Black, "Black"),
+                                    ],
+                                    &mut color,
+                                    &ui_pal,
+                                    30.0,
+                                ) {
+                                    self.config.player_color = color;
+                                    let _ =
+                                        self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
+                                }
+                            },
+                        );
+
+                        let auto_resp = ui_widgets::glass_chip_button(
+                            ui,
+                            "Auto",
                             session.allow_auto_detect,
-                            egui::Button::new("Auto Detect"),
+                            &ui_pal,
                         );
                         if !session.allow_auto_detect {
                             auto_resp.on_disabled_hover_text("Paid tier required");
@@ -2158,7 +1879,8 @@ impl eframe::App for ChessCoachApp {
                             match auto_detect_board() {
                                 Ok(region) => {
                                     self.config.board_region = region;
-                                    let _ = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
+                                    let _ =
+                                        self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
                                     if let Ok(mut st) = self.overlay_state.lock() {
                                         st.status = format!(
                                             "Detected: {}x{} at {},{}",
@@ -2173,56 +1895,19 @@ impl eframe::App for ChessCoachApp {
                                 }
                             }
                         }
-                        if ui.button("Snip Board").clicked() {
+
+                        if ui_widgets::glass_chip_button(ui, "Snip", true, &ui_pal).clicked() {
                             self.begin_snip_calibration(&ctx);
                         }
-                        if ui.button("Templates").clicked() {
-                            self.stop_watching();
-                            self.pending_calibrate_at =
-                                Some(Instant::now() + Duration::from_millis(100));
-                        }
-                        ui.toggle_value(&mut self.show_bounds, "Bounds");
                     });
 
-                    if self.show_bounds {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("X");
-                            ui.add(egui::DragValue::new(&mut self.config.board_region.x).speed(2));
-                            ui.label("Y");
-                            ui.add(egui::DragValue::new(&mut self.config.board_region.y).speed(2));
-                            ui.label("W");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.board_region.width)
-                                    .range(64..=4096)
-                                    .speed(2),
-                            );
-                            ui.label("H");
-                            ui.add(
-                                egui::DragValue::new(&mut self.config.board_region.height)
-                                    .range(64..=4096)
-                                    .speed(2),
-                            );
-                        });
-                    }
-
                     ui.add_space(6.0);
-                    let (btn_text, btn_fill) = if self.watching {
-                        ("Stop", Color32::from_rgba_unmultiplied(195, 60, 60, 230))
+                    let (btn_text, btn_col) = if self.watching {
+                        ("Stop Watching", Color32::from_rgb(205, 52, 56))
                     } else {
-                        ("Start", Color32::from_rgba_unmultiplied(40, 165, 95, 230))
+                        ("Start Watching", ui_pal.accent)
                     };
-                    let action_btn = egui::Button::new(
-                        egui::RichText::new(btn_text)
-                            .size(13.5)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(btn_fill)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(Vec2::new(ui.available_width(), 30.0));
-
-                    if ui.add(action_btn).clicked() {
+                    if ui_widgets::gradient_action_button(ui, btn_text, btn_col, true).clicked() {
                         if self.watching {
                             self.stop_watching();
                         } else {
@@ -2230,15 +1915,15 @@ impl eframe::App for ChessCoachApp {
                         }
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
                     if let Ok(st) = self.overlay_state.lock() {
                         ui.horizontal(|ui| {
                             let mv_str = st.best_move.as_deref().unwrap_or("-");
                             ui.label(
                                 egui::RichText::new(format!("Best: {}", mv_str))
-                                    .size(14.5)
+                                    .size(13.0)
                                     .strong()
-                                    .color(Color32::from_rgb(72, 219, 132)),
+                                    .color(ui_pal.accent_light),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if is_paid_tier && st.rating_summary.move_count > 0 {
@@ -2255,19 +1940,612 @@ impl eframe::App for ChessCoachApp {
                                 if let Some(eval) = st.evaluation {
                                     ui.label(
                                         egui::RichText::new(format!("{}", eval))
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(210, 218, 230)),
+                                            .size(11.5)
+                                            .color(ui_pal.text),
                                     );
                                 }
                             });
                         });
                         ui.label(
                             egui::RichText::new(&st.status)
-                                .size(11.0)
-                                .color(Color32::from_rgb(165, 175, 190)),
+                                .size(10.5)
+                                .color(ui_pal.muted),
                         );
                     }
-                });
+                }
+                MainTab::Openings => {
+                    if !is_paid_tier {
+                        ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(16), |ui| {
+                            ui.label(
+                                egui::RichText::new("Opening Book (Paid Only)")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(ui_pal.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Upgrade to a Paid key (Week, Month, or Lifetime) at glockyton.cc to unlock the searchable 26-opening repertoire book.",
+                                )
+                                .size(12.0)
+                                .color(ui_pal.muted),
+                            );
+                        });
+                    } else {
+                        ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Opening Book")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(ui_pal.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let matches = openings::search_openings(
+                                            &self.paid_openings,
+                                            &self.opening_search_query,
+                                            self.opening_side_filter,
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!("{} openings", matches.len()))
+                                                .size(11.0)
+                                                .color(ui_pal.muted),
+                                        );
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui_widgets::styled_text_input(
+                                    ui,
+                                    &mut self.opening_search_query,
+                                    "Search opening, ECO (B12), or moves...",
+                                    false,
+                                    true,
+                                    ui.available_width() - 56.0,
+                                );
+                                if ui_widgets::glass_chip_button(
+                                    ui,
+                                    "Clear",
+                                    !self.opening_search_query.is_empty(),
+                                    &ui_pal,
+                                )
+                                .clicked()
+                                {
+                                    self.opening_search_query.clear();
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            let mut side_opt = match self.opening_side_filter {
+                                None => 0u8,
+                                Some(PlayerColor::White) => 1u8,
+                                Some(PlayerColor::Black) => 2u8,
+                            };
+                            if ui_widgets::segmented_pills(
+                                ui,
+                                &[(0u8, "All"), (1u8, "White"), (2u8, "Black")],
+                                &mut side_opt,
+                                &ui_pal,
+                                28.0,
+                            ) {
+                                self.opening_side_filter = match side_opt {
+                                    1 => Some(PlayerColor::White),
+                                    2 => Some(PlayerColor::Black),
+                                    _ => None,
+                                };
+                            }
+
+                            ui.add_space(8.0);
+                            let matches: Vec<RuntimeOpening> = openings::search_openings(
+                                &self.paid_openings,
+                                &self.opening_search_query,
+                                self.opening_side_filter,
+                            )
+                            .into_iter()
+                            .cloned()
+                            .collect();
+
+                            let scroll_h = (ui.available_height() - 12.0).max(200.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if matches.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No matching openings found.")
+                                                .size(12.0)
+                                                .color(ui_pal.muted),
+                                        );
+                                    }
+                                    for spec in matches {
+                                        let is_selected = match spec.side {
+                                            OpeningSide::White => {
+                                                self.opening_prefs.white_opening_id == spec.id
+                                            }
+                                            OpeningSide::Black => {
+                                                self.opening_prefs.black_opening_id == spec.id
+                                            }
+                                            OpeningSide::Both => {
+                                                self.opening_prefs.id_for(self.config.player_color)
+                                                    == spec.id
+                                            }
+                                        };
+                                        let stroke_color = if is_selected {
+                                            ui_pal.accent
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                        };
+                                        let fill_color = if is_selected {
+                                            Color32::from_rgba_unmultiplied(
+                                                ui_pal.accent.r(),
+                                                ui_pal.accent.g(),
+                                                ui_pal.accent.b(),
+                                                38,
+                                            )
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(16, 14, 20, 175)
+                                        };
+
+                                        let resp = egui::Frame::NONE
+                                            .fill(fill_color)
+                                            .stroke(Stroke::new(1.0, stroke_color))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (side_txt, side_col) = match spec.side {
+                                                        OpeningSide::White => {
+                                                            ("W", Color32::WHITE)
+                                                        }
+                                                        OpeningSide::Black => (
+                                                            "B",
+                                                            Color32::from_rgb(160, 170, 185),
+                                                        ),
+                                                        OpeningSide::Both => ("ANY", ui_pal.accent_light),
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(format!("[{}]", side_txt))
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(side_col),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(&spec.name)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(ui_pal.text),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if is_selected {
+                                                                ui.label(
+                                                                    egui::RichText::new("ACTIVE")
+                                                                        .size(10.0)
+                                                                        .strong()
+                                                                        .color(ui_pal.accent_light),
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                egui::RichText::new(&spec.eco)
+                                                                    .size(10.5)
+                                                                    .color(ui_pal.muted),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(&spec.line)
+                                                        .size(10.5)
+                                                        .color(ui_pal.muted),
+                                                );
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+
+                                        if resp.clicked() {
+                                            let target_color = match spec.side {
+                                                OpeningSide::White => PlayerColor::White,
+                                                OpeningSide::Black => PlayerColor::Black,
+                                                OpeningSide::Both => self.config.player_color,
+                                            };
+                                            self.opening_prefs.set_for(target_color, &spec.id);
+                                            self.opening_prefs.save();
+                                            self.sync_opening_runtime(true);
+                                            if let Ok(mut st) = self.overlay_state.lock() {
+                                                let side_name = match target_color {
+                                                    PlayerColor::White => "White",
+                                                    PlayerColor::Black => "Black",
+                                                };
+                                                st.status = format!(
+                                                    "{} opening: {}",
+                                                    side_name, spec.name
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(5.0);
+                                    }
+                                });
+                        });
+                    }
+                }
+                MainTab::Themes => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut changed = false;
+                            ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
+                                ui.label(
+                                    egui::RichText::new("COLOR THEME")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ui_pal.muted),
+                                );
+                                ui.add_space(8.0);
+                                egui::Grid::new("theme_grid")
+                                    .num_columns(3)
+                                    .spacing(Vec2::new(6.0, 6.0))
+                                    .show(ui, |ui| {
+                                        for (idx, preset) in ThemePreset::ALL.iter().enumerate() {
+                                            let is_sel = self.prefs.theme_preset == *preset;
+                                            let swatch = match preset {
+                                                ThemePreset::Emerald => Color32::from_rgb(46, 204, 113),
+                                                ThemePreset::Crimson => Color32::from_rgb(235, 58, 62),
+                                                ThemePreset::Cyber => Color32::from_rgb(6, 182, 212),
+                                                ThemePreset::RoyalGold => Color32::from_rgb(245, 158, 11),
+                                                ThemePreset::Frost => Color32::from_rgb(226, 232, 240),
+                                                ThemePreset::Custom => Color32::from_rgba_unmultiplied(
+                                                    self.prefs.custom_primary[0],
+                                                    self.prefs.custom_primary[1],
+                                                    self.prefs.custom_primary[2],
+                                                    255,
+                                                ),
+                                            };
+                                            let cell_w = (ui.available_width() - 12.0) / 3.0;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                Vec2::new(cell_w.max(80.0), 34.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if resp.clicked() {
+                                                self.prefs.theme_preset = *preset;
+                                                changed = true;
+                                            }
+                                            let fill = if is_sel {
+                                                Color32::from_rgba_unmultiplied(
+                                                    swatch.r(),
+                                                    swatch.g(),
+                                                    swatch.b(),
+                                                    42,
+                                                )
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(16, 14, 20, 175)
+                                            };
+                                            let stroke = if is_sel {
+                                                Stroke::new(1.3, swatch)
+                                            } else {
+                                                Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                                )
+                                            };
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(8),
+                                                fill,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                CornerRadius::same(8),
+                                                stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().circle_filled(
+                                                Pos2::new(rect.left() + 13.0, rect.center().y),
+                                                5.0,
+                                                swatch,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(rect.left() + 24.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                preset.label(),
+                                                FontId::proportional(11.5),
+                                                if is_sel { Color32::WHITE } else { ui_pal.muted },
+                                            );
+                                            if idx % 3 == 2 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+
+                                if self.prefs.theme_preset == ThemePreset::Custom {
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("Primary").size(11.5).color(ui_pal.muted));
+                                        let mut c1 = Color32::from_rgba_unmultiplied(
+                                            self.prefs.custom_primary[0],
+                                            self.prefs.custom_primary[1],
+                                            self.prefs.custom_primary[2],
+                                            self.prefs.custom_primary[3],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut c1).changed() {
+                                            self.prefs.custom_primary = c1.to_array();
+                                            changed = true;
+                                        }
+                                        ui.label(egui::RichText::new("Alt").size(11.5).color(ui_pal.muted));
+                                        let mut c2 = Color32::from_rgba_unmultiplied(
+                                            self.prefs.custom_secondary[0],
+                                            self.prefs.custom_secondary[1],
+                                            self.prefs.custom_secondary[2],
+                                            self.prefs.custom_secondary[3],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut c2).changed() {
+                                            self.prefs.custom_secondary = c2.to_array();
+                                            changed = true;
+                                        }
+                                        ui.label(egui::RichText::new("Square").size(11.5).color(ui_pal.muted));
+                                        let mut c3 = Color32::from_rgba_unmultiplied(
+                                            self.prefs.custom_highlight[0],
+                                            self.prefs.custom_highlight[1],
+                                            self.prefs.custom_highlight[2],
+                                            self.prefs.custom_highlight[3],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut c3).changed() {
+                                            self.prefs.custom_highlight = c3.to_array();
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
+                                ui.label(
+                                    egui::RichText::new("ARROW SHAPE")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ui_pal.muted),
+                                );
+                                ui.add_space(6.0);
+                                let mut shape = self.prefs.arrow_shape;
+                                if ui_widgets::segmented_pills(
+                                    ui,
+                                    &[
+                                        (ArrowShape::Classic, "Classic"),
+                                        (ArrowShape::Sleek, "Sleek"),
+                                        (ArrowShape::Curved, "Curved"),
+                                        (ArrowShape::Bold, "Bold"),
+                                        (ArrowShape::Minimal, "Min"),
+                                    ],
+                                    &mut shape,
+                                    &ui_pal,
+                                    30.0,
+                                ) {
+                                    self.prefs.arrow_shape = shape;
+                                    changed = true;
+                                }
+
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new("SQUARE HIGHLIGHTS")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ui_pal.muted),
+                                );
+                                ui.add_space(6.0);
+                                let mut hl = self.prefs.highlight_style;
+                                if ui_widgets::segmented_pills(
+                                    ui,
+                                    &[
+                                        (HighlightStyle::FillAndBorder, "Fill"),
+                                        (HighlightStyle::CornerBrackets, "Corners"),
+                                        (HighlightStyle::Ring, "Ring"),
+                                        (HighlightStyle::SubtleTint, "Tint"),
+                                        (HighlightStyle::None, "Off"),
+                                    ],
+                                    &mut hl,
+                                    &ui_pal,
+                                    30.0,
+                                ) {
+                                    self.prefs.highlight_style = hl;
+                                    changed = true;
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui_widgets::glass_card(
+                                ui,
+                                &ui_pal,
+                                14,
+                                egui::Margin::symmetric(6, 4),
+                                |ui| {
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Star,
+                                        "Arrow Glow Effect",
+                                        false,
+                                        &mut self.prefs.effect_glow,
+                                        "Adds soft neon bloom around move arrows",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Clock,
+                                        "Pulse Animation",
+                                        false,
+                                        &mut self.prefs.effect_pulse,
+                                        "Gentle breathing pulse on the active arrow",
+                                        &ui_pal,
+                                    );
+                                    ui_widgets::hairline_divider(ui);
+                                    changed |= ui_widgets::toggle_row(
+                                        ui,
+                                        IconKind::Shield,
+                                        "Drop Shadow",
+                                        false,
+                                        &mut self.prefs.effect_shadow,
+                                        "Adds depth shadow beneath overlay arrows",
+                                        &ui_pal,
+                                    );
+                                },
+                            );
+
+                            if changed {
+                                self.sync_prefs(true);
+                            }
+                        });
+                }
+                MainTab::Account => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (av_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(38.0, 38.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(av_rect.center(), 19.0, ui_pal.accent);
+                                    let initial = session
+                                        .username
+                                        .chars()
+                                        .next()
+                                        .unwrap_or('G')
+                                        .to_ascii_uppercase()
+                                        .to_string();
+                                    ui.painter().text(
+                                        av_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        initial,
+                                        FontId::proportional(17.0),
+                                        Color32::WHITE,
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&session.username)
+                                                .size(15.0)
+                                                .strong()
+                                                .color(ui_pal.text),
+                                        );
+                                        let tier_col = if is_paid_tier {
+                                            Color32::from_rgb(45, 212, 191)
+                                        } else {
+                                            Color32::from_rgb(251, 191, 36)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                session.tier_label,
+                                                session.remaining_label()
+                                            ))
+                                            .size(11.5)
+                                            .color(tier_col),
+                                        );
+                                    });
+                                });
+                                ui.add_space(10.0);
+                                if ui_widgets::gradient_action_button(
+                                    ui,
+                                    "Sign Out",
+                                    Color32::from_rgb(65, 68, 82),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.lock_session("Signed out.".to_string(), true);
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui_widgets::glass_card(ui, &ui_pal, 14, egui::Margin::same(12), |ui| {
+                                ui.label(
+                                    egui::RichText::new("ENGINE & BOARD SETUP")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(ui_pal.muted),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Think ms")
+                                            .size(12.0)
+                                            .color(ui_pal.text),
+                                    );
+                                    if ui
+                                        .add(egui::Slider::new(
+                                            &mut self.movetime_ms,
+                                            MIN_MOVETIME_MS..=session.max_movetime_ms,
+                                        ))
+                                        .changed()
+                                    {
+                                        self.movetime_shared
+                                            .store(self.movetime_ms, Ordering::Relaxed);
+                                        self.sync_prefs(true);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    for (lbl, ms) in [("1s", 1000u16), ("3s", 3000u16)] {
+                                        let allowed = ms <= session.max_movetime_ms;
+                                        let resp = ui_widgets::glass_chip_button(
+                                            ui,
+                                            lbl,
+                                            allowed,
+                                            &ui_pal,
+                                        );
+                                        if !allowed {
+                                            resp.on_disabled_hover_text("Paid tier required");
+                                        } else if resp.clicked() {
+                                            self.movetime_ms = ms;
+                                            self.movetime_shared.store(ms, Ordering::Relaxed);
+                                            self.sync_prefs(true);
+                                        }
+                                    }
+                                    if ui_widgets::glass_chip_button(
+                                        ui,
+                                        "Capture Templates",
+                                        true,
+                                        &ui_pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.stop_watching();
+                                        self.pending_calibrate_at =
+                                            Some(Instant::now() + Duration::from_millis(100));
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("X").size(11.5).color(ui_pal.muted));
+                                    ui.add(egui::DragValue::new(&mut self.config.board_region.x).speed(2));
+                                    ui.label(egui::RichText::new("Y").size(11.5).color(ui_pal.muted));
+                                    ui.add(egui::DragValue::new(&mut self.config.board_region.y).speed(2));
+                                    ui.label(egui::RichText::new("W").size(11.5).color(ui_pal.muted));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.config.board_region.width)
+                                            .range(64..=4096)
+                                            .speed(2),
+                                    );
+                                    ui.label(egui::RichText::new("H").size(11.5).color(ui_pal.muted));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.config.board_region.height)
+                                            .range(64..=4096)
+                                            .speed(2),
+                                    );
+                                });
+                            });
+                        });
+                }
+            }
         });
 
         if self.license_session.is_some() {
@@ -2291,7 +2569,10 @@ pub fn run_gui() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: ViewportBuilder::default()
             .with_title("Glockyton External Chess.com")
-            .with_inner_size([365.0, 500.0])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_inner_size([360.0, 620.0])
+            .with_min_inner_size([340.0, 520.0])
             .with_resizable(true),
         ..Default::default()
     };
@@ -2301,11 +2582,11 @@ pub fn run_gui() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(12, 14, 18);
-            visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(30, 36, 48, 210);
-            visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(45, 54, 72, 225);
-            visuals.widgets.active.bg_fill = Color32::from_rgb(46, 204, 113);
-            visuals.selection.bg_fill = Color32::from_rgb(39, 174, 96);
+            visuals.panel_fill = Color32::TRANSPARENT;
+            visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(24, 20, 28, 190);
+            visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(38, 32, 44, 210);
+            visuals.widgets.active.bg_fill = Color32::from_rgb(235, 58, 62);
+            visuals.selection.bg_fill = Color32::from_rgb(235, 58, 62);
             cc.egui_ctx.set_visuals(visuals);
             Ok(Box::new(ChessCoachApp::default()))
         }),

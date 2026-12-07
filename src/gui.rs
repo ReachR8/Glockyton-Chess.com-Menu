@@ -1,5 +1,6 @@
 use crate::analyzer::{
-    MoveAnalyzer, MoveRating, RatingSummary, infer_uci_move, parse_board, win_percent,
+    MoveRating, RatedMoveJob, RatingSummary, infer_uci_move, parse_board, rate_played_move,
+    win_percent,
 };
 use crate::engine::{self, EvalScore, MIN_ELO, MIN_USER_ELO, StockfishEngine};
 use crate::explain::{self, MoveExplanation};
@@ -12,15 +13,16 @@ use crate::themes::{AppPreferences, ArrowShape, HighlightStyle, ThemePalette, Th
 use crate::ui_widgets::{self, IconKind, UiPalette};
 use crate::vision::{
     BoardRegion, BoardTracker, DEFAULT_CONFIG_PATH, DEFAULT_TEMPLATES_DIR, GameState, PlayerColor,
-    TemplateSet, VisionConfig, auto_detect_board, is_valid_fen, resolve_asset_path,
-    resolve_writable_path,
+    TemplateSet, VisionConfig, auto_detect_board, calibrate_starting_position, is_valid_fen,
+    resolve_asset_path, resolve_writable_path,
 };
 use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, TextureHandle,
     TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
@@ -96,9 +98,15 @@ struct OverlayState {
     explanation: Option<MoveExplanation>,
     last_rating: Option<(MoveRating, String, i32, Instant)>,
     rating_summary: RatingSummary,
-    thinking_until: Option<Instant>,
+    rating_pending: usize,
+    retry_needed: bool,
     status: String,
+    thinking_until: Option<Instant>,
 }
+
+const MAX_RATING_BACKLOG: usize = 16;
+
+type RatingQueue = Arc<(Mutex<VecDeque<RatedMoveJob>>, Condvar)>;
 
 struct SnipBackdrop {
     texture: TextureHandle,
@@ -145,6 +153,8 @@ pub struct ChessCoachApp {
     snip_start: Option<Pos2>,
     snip_current: Option<Pos2>,
     stop_flag: Option<Arc<AtomicBool>>,
+    retry_flag: Option<Arc<AtomicBool>>,
+    rating_queue: Option<RatingQueue>,
     worker_handles: Vec<thread::JoinHandle<()>>,
     overlay_state: Arc<Mutex<OverlayState>>,
     bg_texture: Option<TextureHandle>,
@@ -260,6 +270,8 @@ impl Default for ChessCoachApp {
             snip_start: None,
             snip_current: None,
             stop_flag: None,
+            retry_flag: None,
+            rating_queue: None,
             worker_handles: Vec::new(),
             overlay_state: Arc::new(Mutex::new(OverlayState {
                 status: "Ready".to_string(),
@@ -494,15 +506,46 @@ impl ChessCoachApp {
         }
     }
 
+    fn report_config_save(&self, applied_label: &str, save_res: Result<(), Box<dyn std::error::Error>>) {
+        if let Ok(mut st) = self.overlay_state.lock() {
+            st.status = match save_res {
+                Ok(()) => applied_label.to_string(),
+                Err(err) => format!("{applied_label} (applied for this session; save failed: {err})"),
+            };
+        }
+    }
+
+    fn calibrate_templates(&mut self, ctx: &egui::Context) {
+        if self.watching {
+            self.stop_watching();
+        }
+        let dir = resolve_writable_path(DEFAULT_TEMPLATES_DIR);
+        let side_name = match self.config.player_color {
+            PlayerColor::White => "White",
+            PlayerColor::Black => "Black",
+        };
+        let res = calibrate_starting_position(&self.config, &dir);
+        if let Ok(mut st) = self.overlay_state.lock() {
+            st.status = match res {
+                Ok(()) => format!(
+                    "Calibrated 14 piece templates ({} starting position). Ready to Start!",
+                    side_name
+                ),
+                Err(err) => format!(
+                    "Template calibration failed: {} — open the starting position as {} and retry.",
+                    err, side_name
+                ),
+            };
+        }
+        ctx.request_repaint();
+    }
+
     fn start_watching(&mut self, ctx: &egui::Context) {
         if self.watching {
             return;
         }
         if !self.worker_handles.is_empty() {
             self.stop_watching();
-        }
-        if self.stockfish_downloading {
-            return;
         }
         let Some(ref session) = self.license_session else {
             return;
@@ -512,19 +555,28 @@ impl ChessCoachApp {
             self.lock_session(err, clear);
             return;
         }
+        if self.stockfish_downloading {
+            return;
+        }
         if !engine::stockfish_exists() {
             self.ensure_stockfish_async(ctx);
             return;
         }
 
         let config = self.config;
-        let _ = config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
+        let config_save_err = config
+            .save(resolve_writable_path(DEFAULT_CONFIG_PATH))
+            .err()
+            .map(|e| e.to_string());
 
         let templates = match TemplateSet::load_preferred(resolve_asset_path(DEFAULT_TEMPLATES_DIR)) {
             Ok(t) => t,
-            Err(_) => {
+            Err(err) => {
                 if let Ok(mut st) = self.overlay_state.lock() {
-                    st.status = "Failed to load piece templates (click Templates to calibrate).".to_string();
+                    st.status = format!(
+                        "Failed to load piece templates ({}) — show the starting position as the selected side and click Calibrate.",
+                        err
+                    );
                 }
                 return;
             }
@@ -532,6 +584,8 @@ impl ChessCoachApp {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let retry_flag = Arc::new(AtomicBool::new(false));
+        let retry_clone = Arc::clone(&retry_flag);
         let elo_shared = Arc::clone(&self.elo_shared);
         let movetime_shared = Arc::clone(&self.movetime_shared);
         let max_elo_shared = Arc::clone(&self.max_elo_shared);
@@ -544,17 +598,23 @@ impl ChessCoachApp {
         let ctx_clone = ctx.clone();
 
         self.stop_flag = Some(stop_flag);
+        self.retry_flag = Some(retry_flag);
         self.watching = true;
         self.show_overlay = true;
 
         if let Ok(mut st) = self.overlay_state.lock() {
             st.rating_summary = RatingSummary::default();
             st.last_rating = None;
-            st.status = "Watching board...".to_string();
+            st.status = match config_save_err {
+                Some(err) => format!("Watching board (applied for session; config save failed: {err})"),
+                None => "Watching board...".to_string(),
+            };
         }
 
-        // Dedicated non-blocking worker for Paid-only Move Ratings (Brilliant to Blunder)
-        let (rating_tx, rating_rx) = mpsc::channel::<(String, bool)>();
+        // Bounded queue of already-inferred player moves so opponent moves never clog rating evaluation
+        let rating_queue: RatingQueue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        self.rating_queue = Some(Arc::clone(&rating_queue));
+        let rating_queue_worker = Arc::clone(&rating_queue);
         let rating_stop = Arc::clone(&stop_clone);
         let rating_prefs = Arc::clone(&prefs_shared);
         let rating_license = Arc::clone(&license_shared);
@@ -563,13 +623,37 @@ impl ChessCoachApp {
         let player_color = config.player_color;
 
         let rating_handle = thread::spawn(move || {
-            let mut analyzer = MoveAnalyzer::new(player_color);
             let mut bg_stockfish: Option<StockfishEngine> = None;
 
-            while let Ok((fen, is_book)) = rating_rx.recv() {
-                if rating_stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            loop {
+                let job = {
+                    let (lock, cvar) = &*rating_queue_worker;
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    loop {
+                        if rating_stop.load(Ordering::Relaxed) {
+                            guard.clear();
+                            if let Ok(mut st) = rating_overlay.lock() {
+                                st.rating_pending = 0;
+                            }
+                            return;
+                        }
+                        if let Some(job) = guard.pop_front() {
+                            if let Ok(mut st) = rating_overlay.lock() {
+                                st.rating_pending = guard.len() + 1;
+                            }
+                            break job;
+                        }
+                        if let Ok(mut st) = rating_overlay.lock() {
+                            st.rating_pending = 0;
+                        }
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                };
 
                 let is_paid = rating_license
                     .lock()
@@ -583,7 +667,6 @@ impl ChessCoachApp {
                     .unwrap_or(false);
 
                 if !is_paid || !ratings_on {
-                    analyzer.sync_fen(&fen);
                     continue;
                 }
 
@@ -597,41 +680,42 @@ impl ChessCoachApp {
                 }
 
                 if let Some(ref mut sf) = bg_stockfish {
-                    let analysis = match analyzer.process_fen_with_book(
-                        &fen,
-                        sf,
-                        is_book,
-                        Some(rating_stop.as_ref()),
-                    ) {
-                        Ok(Some(analysis)) => analysis,
-                        Ok(None) => continue,
+                    match rate_played_move(&job, player_color, sf, Some(rating_stop.as_ref())) {
+                        Ok(analysis) => {
+                            let dest = analysis
+                                .played_move
+                                .as_deref()
+                                .and_then(|m| m.get(2..4))
+                                .unwrap_or("")
+                                .to_string();
+                            if let Ok(mut st) = rating_overlay.lock() {
+                                if rating_stop.load(Ordering::Relaxed) {
+                                    st.rating_pending = 0;
+                                    break;
+                                }
+                                st.rating_summary.record(analysis.rating, analysis.accuracy);
+                                st.last_rating = Some((
+                                    analysis.rating,
+                                    dest,
+                                    analysis.cp_loss,
+                                    Instant::now() + MOVE_RATING_DISPLAY_DURATION,
+                                ));
+                                let rem = rating_queue_worker
+                                    .0
+                                    .lock()
+                                    .map(|q| q.len())
+                                    .unwrap_or(0);
+                                st.rating_pending = rem;
+                            }
+                            rating_ctx.request_repaint();
+                            rating_ctx.request_repaint_of(ViewportId::from_hash_of(
+                                "chess_board_overlay",
+                            ));
+                        }
                         Err(_) => {
                             bg_stockfish = None;
-                            continue;
                         }
-                    };
-                    let dest = analysis
-                        .played_move
-                        .as_deref()
-                        .and_then(|m| m.get(2..4))
-                        .unwrap_or("")
-                        .to_string();
-                    if let Ok(mut st) = rating_overlay.lock() {
-                        if rating_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        st.rating_summary.record(analysis.rating, analysis.accuracy);
-                        st.last_rating = Some((
-                            analysis.rating,
-                            dest,
-                            analysis.cp_loss,
-                            Instant::now() + MOVE_RATING_DISPLAY_DURATION,
-                        ));
                     }
-                    rating_ctx.request_repaint();
-                    rating_ctx.request_repaint_of(ViewportId::from_hash_of(
-                        "chess_board_overlay",
-                    ));
                 }
             }
         });
@@ -675,6 +759,12 @@ impl ChessCoachApp {
             let mut invalid_streak: u8 = 0;
 
             while !stop_clone.load(Ordering::Relaxed) {
+                if retry_clone.swap(false, Ordering::Relaxed) {
+                    last_valid_fen = None;
+                    pending_fen = None;
+                    tracker.reset_cache();
+                }
+
                 let desired_elo = elo_shared
                     .load(Ordering::Relaxed)
                     .min(max_elo_shared.load(Ordering::Relaxed));
@@ -694,7 +784,7 @@ impl ChessCoachApp {
                                     config.player_color,
                                     &mut game_state,
                                     &mut last_valid_fen,
-                                    &rating_tx,
+                                    &rating_queue,
                                     &mut stockfish,
                                     applied_elo,
                                     &movetime_shared,
@@ -745,7 +835,7 @@ impl ChessCoachApp {
                             config.player_color,
                             &mut game_state,
                             &mut last_valid_fen,
-                            &rating_tx,
+                            &rating_queue,
                             &mut stockfish,
                             applied_elo,
                             &movetime_shared,
@@ -775,6 +865,13 @@ impl ChessCoachApp {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        self.retry_flag = None;
+        if let Some(q) = self.rating_queue.take() {
+            if let Ok(mut guard) = q.0.lock() {
+                guard.clear();
+            }
+            q.1.notify_all();
+        }
         for handle in self.worker_handles.drain(..) {
             let _ = handle.join();
         }
@@ -784,6 +881,8 @@ impl ChessCoachApp {
         if let Ok(mut st) = self.overlay_state.lock() {
             st.best_move = None;
             st.evaluation = None;
+            st.rating_pending = 0;
+            st.retry_needed = false;
             st.current_fen = None;
             st.status = "Stopped watching.".to_string();
         }
@@ -1071,16 +1170,15 @@ impl ChessCoachApp {
             self.snip_backdrop = None;
             self.snip_start = None;
             self.snip_current = None;
-            let save_res = self.config.save(resolve_writable_path(DEFAULT_CONFIG_PATH));
-            if let Ok(mut st) = self.overlay_state.lock() {
-                st.status = match save_res {
-                    Ok(()) => format!(
-                        "Board area saved ({}x{} at {},{}). Click Start Watching!",
-                        region.width, region.height, region.x, region.y
-                    ),
-                    Err(err) => format!("Failed to save config: {}", err),
-                };
-            }
+            let save_res = self
+                .config
+                .save(resolve_writable_path(DEFAULT_CONFIG_PATH))
+                .map_err(Into::into);
+            let label = format!(
+                "Board area applied ({}x{} at {},{})",
+                region.width, region.height, region.x, region.y
+            );
+            self.report_config_save(&label, save_res);
             ctx.request_repaint();
         } else if cancelled {
             self.calibrating = false;
@@ -1470,9 +1568,19 @@ impl eframe::App for ChessCoachApp {
                     if outcome.generation == self.auth_generation {
                         match outcome.result {
                             Ok(session) => {
+                                let mut remember_warning: Option<String> = None;
                                 if let Some(ref saved) = outcome.saved_session {
-                                    let _ = license::save_session(saved);
-                                    self.saved_session = Some(saved.clone());
+                                    match license::save_session(saved) {
+                                        Ok(()) => {
+                                            self.saved_session = Some(saved.clone());
+                                        }
+                                        Err(err) => {
+                                            self.saved_session = Some(saved.clone());
+                                            remember_warning = Some(format!(
+                                                "Signed in for this session; could not save remembered login ({err})"
+                                            ));
+                                        }
+                                    }
                                 }
                                 if let Some(book) = outcome.paid_openings {
                                     self.paid_openings = book;
@@ -1488,7 +1596,14 @@ impl eframe::App for ChessCoachApp {
                                 self.next_heartbeat_at =
                                     Some(Instant::now() + LICENSE_HEARTBEAT_INTERVAL);
                                 self.heartbeat_failures = 0;
-                                self.license_status.clear();
+                                if let Some(warn) = remember_warning {
+                                    self.license_status = warn.clone();
+                                    if let Ok(mut st) = self.overlay_state.lock() {
+                                        st.status = warn;
+                                    }
+                                } else {
+                                    self.license_status.clear();
+                                }
                                 if !outcome.is_heartbeat {
                                     self.ensure_stockfish_async(&ctx);
                                 }
@@ -1899,10 +2014,18 @@ impl eframe::App for ChessCoachApp {
                                             let resume = self.watching;
                                             if resume { self.stop_watching(); }
                                             self.config.player_color = color;
-                                            let _ = self.config.save(resolve_writable_path(
-                                                DEFAULT_CONFIG_PATH,
-                                            ));
+                                            let side_label = match color {
+                                                PlayerColor::White => "Side set to White",
+                                                PlayerColor::Black => "Side set to Black",
+                                            };
+                                            let save_res = self
+                                                .config
+                                                .save(resolve_writable_path(DEFAULT_CONFIG_PATH))
+                                                .map_err(Into::into);
                                             if resume { self.start_watching(&ctx); }
+                                            if !resume || save_res.is_err() {
+                                                self.report_config_save(side_label, save_res);
+                                            }
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
@@ -1920,22 +2043,20 @@ impl eframe::App for ChessCoachApp {
                                                 match auto_detect_board() {
                                                     Ok(region) => {
                                                         self.config.board_region = region;
-                                                        let _ = self.config.save(
-                                                            resolve_writable_path(
+                                                        let save_res = self
+                                                            .config
+                                                            .save(resolve_writable_path(
                                                                 DEFAULT_CONFIG_PATH,
-                                                            ),
+                                                            ))
+                                                            .map_err(Into::into);
+                                                        let label = format!(
+                                                            "Board: {}x{} at {},{}",
+                                                            region.width,
+                                                            region.height,
+                                                            region.x,
+                                                            region.y
                                                         );
-                                                        if let Ok(mut st) =
-                                                            self.overlay_state.lock()
-                                                        {
-                                                            st.status = format!(
-                                                                "Board: {}x{} at {},{}",
-                                                                region.width,
-                                                                region.height,
-                                                                region.x,
-                                                                region.y
-                                                            );
-                                                        }
+                                                        self.report_config_save(&label, save_res);
                                                     }
                                                     Err(err) => {
                                                         if let Ok(mut st) =
@@ -1952,9 +2073,20 @@ impl eframe::App for ChessCoachApp {
                                             if ui_widgets::glass_chip_button(
                                                 ui, "Snip", true, &ui_pal,
                                             )
+                                            .on_hover_text("Drag a box around the 8x8 chessboard")
                                             .clicked()
                                             {
                                                 self.begin_snip_calibration(&ctx);
+                                            }
+                                            if ui_widgets::glass_chip_button(
+                                                ui, "Tpl", true, &ui_pal,
+                                            )
+                                            .on_hover_text(
+                                                "Calibrate piece templates from the starting chess position with your selected W/B orientation",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.calibrate_templates(&ctx);
                                             }
                                         });
                                         ui.add_space(4.0);
@@ -2141,6 +2273,8 @@ impl eframe::App for ChessCoachApp {
 
                         ui.add_space(7.0);
                         // 4. Compact Telemetry Strip
+                        let mut trigger_retry = false;
+                        let mut trigger_calibrate = false;
                         ui_widgets::glass_card(
                             ui,
                             &ui_pal,
@@ -2159,16 +2293,54 @@ impl eframe::App for ChessCoachApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if is_paid_tier && st.rating_summary.move_count > 0
+                                                if self.watching && st.retry_needed {
+                                                    if ui_widgets::glass_chip_button(
+                                                        ui, "Retry", true, &ui_pal,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        trigger_retry = true;
+                                                    }
+                                                } else if st.status.contains("Calibrate") {
+                                                    if ui_widgets::glass_chip_button(
+                                                        ui,
+                                                        "Calibrate Templates",
+                                                        true,
+                                                        &ui_pal,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        trigger_calibrate = true;
+                                                    }
+                                                }
+                                                if is_paid_tier
+                                                    && (st.rating_summary.move_count > 0
+                                                        || st.rating_pending > 0
+                                                        || st.rating_summary.unrated > 0)
                                                 {
+                                                    let acc_txt = if st.rating_summary.move_count > 0 {
+                                                        if st.rating_pending > 0 {
+                                                            format!(
+                                                                "Acc {:.1}% ({} pending)",
+                                                                st.rating_summary.mean_accuracy(),
+                                                                st.rating_pending
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Acc {:.1}%",
+                                                                st.rating_summary.mean_accuracy()
+                                                            )
+                                                        }
+                                                    } else if st.rating_pending > 0 {
+                                                        format!("Rating ({} pending)", st.rating_pending)
+                                                    } else {
+                                                        "Unrated".to_string()
+                                                    };
                                                     ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "Acc {:.1}%",
-                                                            st.rating_summary.mean_accuracy()
-                                                        ))
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(163, 190, 140)),
+                                                        egui::RichText::new(acc_txt)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(163, 190, 140)),
                                                     );
                                                 }
                                                 if !st.hint_pending(ui.ctx()) && let Some(eval) = st.evaluation {
@@ -2189,6 +2361,18 @@ impl eframe::App for ChessCoachApp {
                                 }
                             },
                         );
+                        if trigger_retry {
+                            if let Ok(mut st) = self.overlay_state.lock() {
+                                st.retry_needed = false;
+                                st.status = "Retrying current position...".to_string();
+                            }
+                            if let Some(ref flag) = self.retry_flag {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if trigger_calibrate {
+                            self.calibrate_templates(&ctx);
+                        }
                     }
                     MainTab::Openings => {
                         if !is_paid_tier {
@@ -2886,13 +3070,33 @@ pub fn run_gui() -> eframe::Result<()> {
     )
 }
 
+fn recover_engine(
+    stockfish: &mut StockfishEngine,
+    applied_elo: u16,
+    limit_strength: bool,
+) -> Result<(), String> {
+    let mut fresh = StockfishEngine::spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    fresh.init_uci().map_err(|e| format!("init_uci failed: {e}"))?;
+    fresh
+        .configure_for_bullet()
+        .map_err(|e| format!("configure failed: {e}"))?;
+    fresh
+        .set_elo(applied_elo.max(MIN_ELO))
+        .map_err(|e| format!("set_elo failed: {e}"))?;
+    fresh
+        .set_limit_strength(limit_strength)
+        .map_err(|e| format!("set_limit_strength failed: {e}"))?;
+    *stockfish = fresh;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_settled_fen(
     fen: String,
     player_color: PlayerColor,
     game_state: &mut GameState,
     last_valid_fen: &mut Option<String>,
-    rating_tx: &mpsc::Sender<(String, bool)>,
+    rating_queue: &RatingQueue,
     stockfish: &mut StockfishEngine,
     applied_elo: u16,
     movetime_shared: &Arc<AtomicU16>,
@@ -2953,6 +3157,33 @@ fn handle_settled_fen(
         )
     });
 
+    let raw_prefs = prefs_shared
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let prefs_snap = effective_prefs_for_tier(&raw_prefs, is_paid_tier);
+
+    let mut queued_pending = 0usize;
+    if is_paid_tier
+        && prefs_snap.move_ratings_enabled
+        && let (Some(before_fen), Some(played_mv)) = (previous, played_move.clone())
+    {
+        let (lock, cvar) = &**rating_queue;
+        if let Ok(mut guard) = lock.lock() {
+            while guard.len() >= MAX_RATING_BACKLOG {
+                guard.pop_front();
+            }
+            guard.push_back(RatedMoveJob {
+                before_fen,
+                after_fen: fen.clone(),
+                played_move: played_mv,
+                is_book: played_book,
+            });
+            queued_pending = guard.len();
+            cvar.notify_one();
+        }
+    }
+
     if let Ok(mut st) = overlay_state.lock() {
         st.current_fen = Some(fen.clone());
         st.thinking_until = None;
@@ -2960,8 +3191,11 @@ fn handle_settled_fen(
         st.alt_moves.clear();
         st.evaluation = None;
         st.explanation = None;
+        st.retry_needed = false;
+        if queued_pending > 0 {
+            st.rating_pending = st.rating_pending.max(queued_pending);
+        }
     }
-    let _ = rating_tx.send((fen.clone(), played_book));
 
     if played_move.is_some() || (matches!(player_color, PlayerColor::Black)
         && fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR ")) {
@@ -3000,11 +3234,6 @@ fn handle_settled_fen(
         return;
     }
 
-    let raw_prefs = prefs_shared
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let prefs_snap = effective_prefs_for_tier(&raw_prefs, is_paid_tier);
     let movetime_ms = movetime_shared
         .load(Ordering::Relaxed)
         .min(max_movetime_shared.load(Ordering::Relaxed))
@@ -3089,14 +3318,19 @@ fn handle_settled_fen(
                 }
             }
             Err(err) => {
-                if let Ok(mut st) = overlay_state.lock() {
-                    st.status = format!("Stockfish restarted after error: {}", err);
-                }
-                if let Ok(mut fresh) = StockfishEngine::spawn() {
-                    if fresh.init_uci().is_ok() {
-                        let _ = fresh.configure_for_bullet();
-                        let _ = fresh.set_elo(applied_elo.max(MIN_ELO));
-                        *stockfish = fresh;
+                match recover_engine(stockfish, applied_elo, true) {
+                    Ok(()) => {
+                        *last_valid_fen = None;
+                        if let Ok(mut st) = overlay_state.lock() {
+                            st.retry_needed = false;
+                            st.status = format!("Stockfish recovered ({}); retrying position...", err);
+                        }
+                    }
+                    Err(restart_err) => {
+                        if let Ok(mut st) = overlay_state.lock() {
+                            st.retry_needed = true;
+                            st.status = format!("Engine error: {} · Restart failed: {}", err, restart_err);
+                        }
                     }
                 }
             }
@@ -3191,14 +3425,19 @@ fn handle_settled_fen(
             }
         }
         Err(err) => {
-            if let Ok(mut st) = overlay_state.lock() {
-                st.status = format!("Stockfish restarted after error: {}", err);
-            }
-            if let Ok(mut fresh) = StockfishEngine::spawn() {
-                if fresh.init_uci().is_ok() {
-                    let _ = fresh.configure_for_bullet();
-                    let _ = fresh.set_elo(applied_elo.max(MIN_ELO));
-                    *stockfish = fresh;
+            match recover_engine(stockfish, applied_elo, applied_elo < engine::MAX_ELO) {
+                Ok(()) => {
+                    *last_valid_fen = None;
+                    if let Ok(mut st) = overlay_state.lock() {
+                        st.retry_needed = false;
+                        st.status = format!("Stockfish recovered ({}); retrying position...", err);
+                    }
+                }
+                Err(restart_err) => {
+                    if let Ok(mut st) = overlay_state.lock() {
+                        st.retry_needed = true;
+                        st.status = format!("Engine error: {} · Restart failed: {}", err, restart_err);
+                    }
                 }
             }
         }

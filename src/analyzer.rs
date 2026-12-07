@@ -18,6 +18,7 @@ pub enum MoveRating {
     Inaccuracy,
     Mistake,
     Blunder,
+    Unrated,
 }
 
 impl MoveRating {
@@ -32,6 +33,7 @@ impl MoveRating {
             MoveRating::Inaccuracy => "?!",
             MoveRating::Mistake => "?",
             MoveRating::Blunder => "??",
+            MoveRating::Unrated => "·",
         }
     }
 
@@ -46,6 +48,7 @@ impl MoveRating {
             MoveRating::Inaccuracy => "Inaccuracy",
             MoveRating::Mistake => "Mistake",
             MoveRating::Blunder => "Blunder",
+            MoveRating::Unrated => "Unrated",
         }
     }
 
@@ -60,6 +63,7 @@ impl MoveRating {
             MoveRating::Inaccuracy => (240, 193, 92),
             MoveRating::Mistake => (230, 145, 44),
             MoveRating::Blunder => (202, 52, 49),
+            MoveRating::Unrated => (148, 163, 184),
         }
     }
 }
@@ -74,10 +78,15 @@ pub struct RatingSummary {
     pub inaccuracy: u32,
     pub mistake: u32,
     pub blunder: u32,
+    pub unrated: u32,
 }
 
 impl RatingSummary {
     pub fn record(&mut self, rating: MoveRating, accuracy: f64) {
+        if rating == MoveRating::Unrated {
+            self.unrated += 1;
+            return;
+        }
         self.move_count += 1;
         self.accuracy_sum += accuracy;
         match rating {
@@ -89,6 +98,7 @@ impl RatingSummary {
             MoveRating::Inaccuracy => self.inaccuracy += 1,
             MoveRating::Mistake => self.mistake += 1,
             MoveRating::Blunder => self.blunder += 1,
+            MoveRating::Unrated => {}
         }
     }
 
@@ -126,6 +136,104 @@ pub struct MoveAnalysis {
     pub accuracy: f64,
 }
 
+/// Pre-inferred played move ready for background rating evaluation.
+#[derive(Debug, Clone)]
+pub struct RatedMoveJob {
+    pub before_fen: String,
+    pub after_fen: String,
+    pub played_move: String,
+    pub is_book: bool,
+}
+
+/// Evaluates an already-inferred player move using its exact before/after positions.
+pub fn rate_played_move(
+    job: &RatedMoveJob,
+    player_color: PlayerColor,
+    engine: &mut StockfishEngine,
+    stop_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<MoveAnalysis> {
+    let material_before = material_balance(&job.before_fen, player_color);
+    let material_after = material_balance(&job.after_fen, player_color);
+    let material_delta = material_after - material_before;
+
+    let piece_exposed_to_capture = parse_board(&job.before_fen)
+        .zip(parse_board(&job.after_fen))
+        .is_some_and(|(before, after)| newly_exposed_piece(&before, &after, player_color));
+
+    if job.is_book {
+        return Ok(MoveAnalysis {
+            played_move: Some(job.played_move.clone()),
+            best_move: job.played_move.clone(),
+            material_delta,
+            piece_exposed_to_capture,
+            eval_before: None,
+            eval_after: None,
+            is_brilliant: false,
+            rating: MoveRating::Book,
+            cp_loss: 0,
+            accuracy: 100.0,
+        });
+    }
+
+    let before_fen = with_active_color(&job.before_fen, player_color);
+    let after_fen = with_active_color(&job.after_fen, opponent(player_color));
+
+    // Temporarily switch Stockfish to full strength at depth 14 with MultiPV=2, then restore.
+    engine.set_limit_strength(false)?;
+    let before_res =
+        engine.analyze_multipv_depth_cancellable(&before_fen, FULL_STRENGTH_DEPTH, 2, stop_flag);
+    let after_res = before_res
+        .as_ref()
+        .ok()
+        .map(|_| engine.analyze_fen_depth_cancellable(&after_fen, FULL_STRENGTH_DEPTH, stop_flag));
+    let _ = engine.set_multipv(1);
+    let restore_res = engine.set_limit_strength(true);
+
+    let before_lines = before_res?;
+    let top_before = before_lines.first().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "failed to analyze pre-move position")
+    })?;
+    let second_eval = before_lines.get(1).and_then(|c| c.eval);
+    let after_analysis = after_res.transpose()?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Other, "failed to analyze post-move position")
+    })?;
+    restore_res?;
+
+    // UCI scores are from the side-to-move's perspective:
+    // - before_fen has player to move -> keep sign
+    // - after_fen has opponent to move -> negate sign
+    let eval_before = top_before.eval;
+    let eval_after = match (after_analysis.best_move.as_str(), after_analysis.evaluation) {
+        ("(none)", Some(EvalScore::Mate(0))) => Some(EvalScore::Mate(1)),
+        (_, score) => score.map(negate_eval),
+    };
+
+    let (rating, cp_loss, accuracy) = classify_move(
+        Some(job.played_move.as_str()),
+        &top_before.uci_move,
+        second_eval,
+        material_delta,
+        piece_exposed_to_capture,
+        eval_before,
+        eval_after,
+        job.is_book,
+    );
+    let is_brilliant = rating == MoveRating::Brilliant;
+
+    Ok(MoveAnalysis {
+        played_move: Some(job.played_move.clone()),
+        best_move: top_before.uci_move.clone(),
+        material_delta,
+        piece_exposed_to_capture,
+        eval_before,
+        eval_after,
+        is_brilliant,
+        rating,
+        cp_loss,
+        accuracy,
+    })
+}
+
 /// Tracks consecutive FEN states detected from the screen and evaluates player moves.
 pub struct MoveAnalyzer {
     player_color: PlayerColor,
@@ -138,11 +246,6 @@ impl MoveAnalyzer {
             player_color,
             previous_fen: None,
         }
-    }
-
-    /// Updates `previous_fen` without running a depth-16 Stockfish search (used when Brilliant checking is disabled).
-    pub fn sync_fen(&mut self, current_fen: &str) {
-        self.previous_fen = Some(current_fen.to_string());
     }
 
     /// Processes a newly detected FEN string.
@@ -172,92 +275,19 @@ impl MoveAnalyzer {
         }
 
         // Only analyze when the player made a move (not when the opponent moved).
-        let played_move = infer_uci_move(&prev_fen, current_fen, self.player_color);
-        if played_move.is_none() {
+        let Some(played_move) = infer_uci_move(&prev_fen, current_fen, self.player_color) else {
             self.previous_fen = Some(current_fen.to_string());
             return Ok(None);
-        }
-
-        let material_before = material_balance(&prev_fen, self.player_color);
-        let material_after = material_balance(current_fen, self.player_color);
-        let material_delta = material_after - material_before;
-
-        let piece_exposed_to_capture = parse_board(&prev_fen).zip(parse_board(current_fen))
-            .is_some_and(|(before, after)| newly_exposed_piece(&before, &after, self.player_color));
+        };
         self.previous_fen = Some(current_fen.to_string());
 
-        if is_book {
-            return Ok(Some(MoveAnalysis {
-                best_move: played_move.clone().unwrap_or_default(),
-                played_move,
-                material_delta,
-                piece_exposed_to_capture,
-                eval_before: None,
-                eval_after: None,
-                is_brilliant: false,
-                rating: MoveRating::Book,
-                cp_loss: 0,
-                accuracy: 100.0,
-            }));
-        }
-
-        let before_fen = with_active_color(&prev_fen, self.player_color);
-        let after_fen = with_active_color(current_fen, opponent(self.player_color));
-
-        // Temporarily switch Stockfish to full strength at depth 14 with MultiPV=2, then restore.
-        engine.set_limit_strength(false)?;
-        let before_res =
-            engine.analyze_multipv_depth_cancellable(&before_fen, FULL_STRENGTH_DEPTH, 2, stop_flag);
-        let after_res = before_res
-            .as_ref()
-            .ok()
-            .map(|_| engine.analyze_fen_depth_cancellable(&after_fen, FULL_STRENGTH_DEPTH, stop_flag));
-        let _ = engine.set_multipv(1);
-        let restore_res = engine.set_limit_strength(true);
-
-        let before_lines = before_res?;
-        let top_before = before_lines.first().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "failed to analyze pre-move position")
-        })?;
-        let second_eval = before_lines.get(1).and_then(|c| c.eval);
-        let after_analysis = after_res.transpose()?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "failed to analyze post-move position")
-        })?;
-        restore_res?;
-
-        // UCI scores are from the side-to-move's perspective:
-        // - before_fen has player to move -> keep sign
-        // - after_fen has opponent to move -> negate sign
-        let eval_before = top_before.eval;
-        let eval_after = match (after_analysis.best_move.as_str(), after_analysis.evaluation) {
-            ("(none)", Some(EvalScore::Mate(0))) => Some(EvalScore::Mate(1)),
-            (_, score) => score.map(negate_eval),
-        };
-
-        let (rating, cp_loss, accuracy) = classify_move(
-            played_move.as_deref(),
-            &top_before.uci_move,
-            second_eval,
-            material_delta,
-            piece_exposed_to_capture,
-            eval_before,
-            eval_after,
-            is_book,
-        );
-        let is_brilliant = rating == MoveRating::Brilliant;
-
-        Ok(Some(MoveAnalysis {
+        let job = RatedMoveJob {
+            before_fen: prev_fen,
+            after_fen: current_fen.to_string(),
             played_move,
-            best_move: top_before.uci_move.clone(),
-            material_delta,
-            piece_exposed_to_capture,
-            eval_before,
-            eval_after,
-            is_brilliant,
-            rating,
-            cp_loss,
-            accuracy,
-        }))
+            is_book,
+        };
+        rate_played_move(&job, self.player_color, engine, stop_flag).map(Some)
     }
 }
 
@@ -311,20 +341,15 @@ pub fn classify_move(
         return (MoveRating::Book, 0, 100.0);
     }
 
-    let cp_loss = match (eval_before, eval_after) {
-        (Some(b), Some(a)) => (eval_to_cp_i32(b) - eval_to_cp_i32(a)).max(0),
-        _ => 0,
-    };
-    let accuracy = match (eval_before, eval_after) {
-        (Some(b), Some(a)) => move_accuracy_pct(b, a),
-        _ => {
-            if played_move == Some(best_move) {
-                100.0
-            } else {
-                85.0
-            }
+    let (Some(b), Some(a)) = (eval_before, eval_after) else {
+        if !best_move.is_empty() && played_move == Some(best_move) {
+            return (MoveRating::Best, 0, 100.0);
         }
+        return (MoveRating::Unrated, 0, 0.0);
     };
+
+    let cp_loss = (eval_to_cp_i32(b) - eval_to_cp_i32(a)).max(0);
+    let accuracy = move_accuracy_pct(b, a);
 
     if evaluate_brilliant(
         played_move,
@@ -981,5 +1006,115 @@ mod tests {
         assert_eq!(blunder, MoveRating::Blunder);
         assert_eq!(loss, 410);
         assert!(acc < 50.0);
+    }
+
+    #[test]
+    fn missing_evals_rate_unrated_and_preserve_best_move() {
+        let (rating, loss, acc) = classify_move(
+            Some("a2a3"),
+            "e2e4",
+            None,
+            0,
+            false,
+            None,
+            Some(EvalScore::Centipawns(25)),
+            false,
+        );
+        assert_eq!(rating, MoveRating::Unrated);
+        assert_eq!(loss, 0);
+        assert_eq!(acc, 0.0);
+
+        let (matched, m_loss, m_acc) = classify_move(
+            Some("e2e4"),
+            "e2e4",
+            None,
+            0,
+            false,
+            Some(EvalScore::Centipawns(30)),
+            None,
+            false,
+        );
+        assert_eq!(matched, MoveRating::Best);
+        assert_eq!(m_loss, 0);
+        assert_eq!(m_acc, 100.0);
+
+        let mut summary = RatingSummary::default();
+        summary.record(MoveRating::Best, 100.0);
+        summary.record(MoveRating::Unrated, 0.0);
+        summary.record(MoveRating::Unrated, 85.0);
+        assert_eq!(summary.move_count, 1);
+        assert_eq!(summary.unrated, 2);
+        assert_eq!(summary.mean_accuracy(), 100.0);
+    }
+
+    #[test]
+    #[ignore = "requires the bundled Stockfish executable"]
+    fn measure_fast_game_rating_backlog() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+        use std::time::{Duration, Instant};
+
+        let jobs = [
+            RatedMoveJob {
+                before_fen: "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2".into(),
+                after_fen: "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2".into(),
+                played_move: "g1f3".into(),
+                is_book: false,
+            },
+            RatedMoveJob {
+                before_fen: "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3".into(),
+                after_fen: "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3".into(),
+                played_move: "f1b5".into(),
+                is_book: false,
+            },
+            RatedMoveJob {
+                before_fen: "r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4".into(),
+                after_fen: "r1bqkbnr/1ppp1ppp/p1n5/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 1 4".into(),
+                played_move: "b5a4".into(),
+                is_book: false,
+            },
+            RatedMoveJob {
+                before_fen: "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 5".into(),
+                after_fen: "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1 b kq - 3 5".into(),
+                played_move: "e1g1".into(),
+                is_book: false,
+            },
+        ];
+
+        let queue = Arc::new((Mutex::new(VecDeque::from(jobs)), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let summary = Arc::new(Mutex::new(RatingSummary::default()));
+        let peak_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let q = Arc::clone(&queue);
+        let s = Arc::clone(&stop);
+        let sum = Arc::clone(&summary);
+        let peak = Arc::clone(&peak_pending);
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let mut sf = StockfishEngine::spawn().unwrap();
+            sf.init_uci().unwrap();
+            let _ = sf.configure_resources(2, 64);
+            loop {
+                let job = {
+                    let (lock, _) = &*q;
+                    let mut guard = lock.lock().unwrap();
+                    let pending = guard.len();
+                    peak.fetch_max(pending, std::sync::atomic::Ordering::Relaxed);
+                    guard.pop_front()
+                };
+                let Some(job) = job else { break };
+                if let Ok(a) = rate_played_move(&job, PlayerColor::White, &mut sf, Some(&s)) {
+                    sum.lock().unwrap().record(a.rating, a.accuracy);
+                }
+            }
+        });
+        worker.join().unwrap();
+        let elapsed = started.elapsed();
+        let guard = summary.lock().unwrap();
+        assert_eq!(guard.move_count, 4);
+        assert!(peak_pending.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        assert!(elapsed < Duration::from_secs(15), "took {:?}", elapsed);
+        println!("Fast-game 4-move rating burst finished in {:?}, acc={:.1}%", elapsed, guard.mean_accuracy());
     }
 }

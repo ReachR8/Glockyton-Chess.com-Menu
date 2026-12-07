@@ -71,11 +71,11 @@ fn reconstruct_verifying_key() -> Result<VerifyingKey, LicenseError> {
 
 #[cfg(all(windows, not(debug_assertions)))]
 pub fn is_debugger_attached() -> bool {
-    use windows::Win32::Foundation::BOOL;
     use windows::Win32::System::Diagnostics::Debug::{
         CheckRemoteDebuggerPresent, IsDebuggerPresent,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::core::BOOL;
 
     unsafe {
         if IsDebuggerPresent().as_bool() {

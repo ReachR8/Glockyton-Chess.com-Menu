@@ -2774,51 +2774,24 @@ impl eframe::App for ChessCoachApp {
                                         if self.prefs.theme_preset == ThemePreset::Custom {
                                             ui.add_space(8.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Primary")
-                                                        .size(11.5)
-                                                        .color(ui_pal.muted),
-                                                );
-                                                let mut c1 = Color32::from_rgba_unmultiplied(
-                                                    self.prefs.custom_primary[0],
-                                                    self.prefs.custom_primary[1],
-                                                    self.prefs.custom_primary[2],
-                                                    self.prefs.custom_primary[3],
-                                                );
-                                                if ui.color_edit_button_srgba(&mut c1).changed() {
-                                                    self.prefs.custom_primary = c1.to_array();
-                                                    changed = true;
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new("Alt")
-                                                        .size(11.5)
-                                                        .color(ui_pal.muted),
-                                                );
-                                                let mut c2 = Color32::from_rgba_unmultiplied(
-                                                    self.prefs.custom_secondary[0],
-                                                    self.prefs.custom_secondary[1],
-                                                    self.prefs.custom_secondary[2],
-                                                    self.prefs.custom_secondary[3],
-                                                );
-                                                if ui.color_edit_button_srgba(&mut c2).changed() {
-                                                    self.prefs.custom_secondary = c2.to_array();
-                                                    changed = true;
-                                                }
-                                                ui.label(
-                                                    egui::RichText::new("Square")
-                                                        .size(11.5)
-                                                        .color(ui_pal.muted),
-                                                );
-                                                let mut c3 = Color32::from_rgba_unmultiplied(
-                                                    self.prefs.custom_highlight[0],
-                                                    self.prefs.custom_highlight[1],
-                                                    self.prefs.custom_highlight[2],
-                                                    self.prefs.custom_highlight[3],
-                                                );
-                                                if ui.color_edit_button_srgba(&mut c3).changed() {
-                                                    self.prefs.custom_highlight = c3.to_array();
-                                                    changed = true;
-                                                }
+                                                let edit_rgba = |ui: &mut egui::Ui, label: &str, rgba: &mut [u8; 4]| -> bool {
+                                                    ui.label(
+                                                        egui::RichText::new(label)
+                                                            .size(11.5)
+                                                            .color(ui_pal.muted),
+                                                    );
+                                                    let mut col = Color32::from_rgba_unmultiplied(
+                                                        rgba[0], rgba[1], rgba[2], rgba[3],
+                                                    );
+                                                    if ui.color_edit_button_srgba(&mut col).changed() {
+                                                        *rgba = col.to_srgba_unmultiplied();
+                                                        return true;
+                                                    }
+                                                    false
+                                                };
+                                                changed |= edit_rgba(ui, "Primary", &mut self.prefs.custom_primary);
+                                                changed |= edit_rgba(ui, "Alt", &mut self.prefs.custom_secondary);
+                                                changed |= edit_rgba(ui, "Square", &mut self.prefs.custom_highlight);
                                             });
                                         }
                                     },

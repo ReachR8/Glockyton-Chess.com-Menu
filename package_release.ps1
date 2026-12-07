@@ -33,35 +33,46 @@ if ($actualHash -ne $expectedHash) {
 }
 
 Write-Host "Building release binary..."
-& $cargo build --release
+$buildLines = & $cargo build --release --message-format=json-render-diagnostics
 if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release failed with exit code $LASTEXITCODE"
 }
 
-$exeSrc = Join-Path $repoRoot "target\release\stockfish-uci.exe"
-if (-not (Test-Path $exeSrc)) {
-    throw "Release binary not found at $exeSrc"
+$exeSrc = $null
+foreach ($line in $buildLines) {
+    if ($line -is [string] -and $line.StartsWith("{")) {
+        $msg = $line | ConvertFrom-Json -ErrorAction SilentlyContinue
+        if ($msg -and $msg.reason -eq "compiler-artifact" -and $msg.target.name -eq "stockfish-uci" -and $msg.executable) {
+            $exeSrc = $msg.executable
+        }
+    }
+}
+if (-not $exeSrc -or -not (Test-Path $exeSrc)) {
+    throw "Release binary reported by Cargo was not found: $exeSrc"
 }
 
 $distDir = Join-Path $repoRoot "dist"
-$bundleDir = Join-Path $distDir "Glockyton-External-Chess"
-$webBundleDir = Join-Path $distDir "Glockyton-External-Chess-Web"
-$zipPath = Join-Path $distDir "Glockyton-External-Chess-Windows-x64.zip"
-$webZipPath = Join-Path $distDir "Glockyton-External-Chess-Web.zip"
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+$stageDir = Join-Path $distDir ("_stage_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 
-foreach ($p in @($bundleDir, $webBundleDir, $zipPath, $webZipPath)) {
-    if (Test-Path $p) {
-        Remove-Item -Recurse -Force $p
-    }
-}
+$bundleName = "Glockyton-External-Chess"
+$webBundleName = "Glockyton-External-Chess-Web"
+$zipName = "Glockyton-External-Chess-Windows-x64.zip"
+$webZipName = "Glockyton-External-Chess-Web.zip"
 
-$bundleStockfishDir = Join-Path $bundleDir "assets\stockfish"
-New-Item -ItemType Directory -Force -Path $bundleStockfishDir | Out-Null
+$stageBundleDir = Join-Path $stageDir $bundleName
+$stageWebBundleDir = Join-Path $stageDir $webBundleName
+$stageZipPath = Join-Path $stageDir $zipName
+$stageWebZipPath = Join-Path $stageDir $webZipName
 
-Copy-Item -Force $exeSrc (Join-Path $bundleDir "Glockyton-External-Chess.exe")
-Copy-Item -Force $stockfishSrc (Join-Path $bundleStockfishDir "stockfish.exe")
+try {
+    $stageStockfishDir = Join-Path $stageBundleDir "assets\stockfish"
+    New-Item -ItemType Directory -Force -Path $stageStockfishDir | Out-Null
 
-$readmeContent = @"
+    Copy-Item -Force $exeSrc (Join-Path $stageBundleDir "Glockyton-External-Chess.exe")
+    Copy-Item -Force $stockfishSrc (Join-Path $stageStockfishDir "stockfish.exe")
+
+    $readmeContent = @"
 Glockyton External Chess.com
 ===========================
 
@@ -72,17 +83,58 @@ How to run:
 4. On first launch of the web edition, the verified Stockfish engine will download automatically.
 5. Click "Auto Detect" (Paid) or "Snip Board", select White or Black, and click "Start".
 "@
-Set-Content -Path (Join-Path $bundleDir "README.txt") -Value $readmeContent -Encoding UTF8
+    Set-Content -Path (Join-Path $stageBundleDir "README.txt") -Value $readmeContent -Encoding UTF8
 
-# Lightweight web bundle (all visual assets encrypted inside exe; verified Stockfish auto-downloads on first launch)
-New-Item -ItemType Directory -Force -Path $webBundleDir | Out-Null
-Copy-Item -Force $exeSrc (Join-Path $webBundleDir "Glockyton-External-Chess.exe")
-Set-Content -Path (Join-Path $webBundleDir "README.txt") -Value $readmeContent -Encoding UTF8
+    # Lightweight web bundle (all visual assets encrypted inside exe; verified Stockfish auto-downloads on first launch)
+    New-Item -ItemType Directory -Force -Path $stageWebBundleDir | Out-Null
+    Copy-Item -Force $exeSrc (Join-Path $stageWebBundleDir "Glockyton-External-Chess.exe")
+    Set-Content -Path (Join-Path $stageWebBundleDir "README.txt") -Value $readmeContent -Encoding UTF8
 
-Compress-Archive -Path $bundleDir -DestinationPath $zipPath -Force
-Compress-Archive -Path $webBundleDir -DestinationPath $webZipPath -Force
+    Compress-Archive -Path $stageBundleDir -DestinationPath $stageZipPath -Force
+    Compress-Archive -Path $stageWebBundleDir -DestinationPath $stageWebZipPath -Force
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    foreach ($check in @(
+        @{ Path = $stageZipPath; Expected = @("$bundleName/Glockyton-External-Chess.exe", "$bundleName/assets/stockfish/stockfish.exe", "$bundleName/README.txt") },
+        @{ Path = $stageWebZipPath; Expected = @("$webBundleName/Glockyton-External-Chess.exe", "$webBundleName/README.txt") }
+    )) {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($check.Path)
+        try {
+            $entryNames = $archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
+            foreach ($req in $check.Expected) {
+                $match = $archive.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $req } | Select-Object -First 1
+                if (-not $match -or $match.Length -le 0) {
+                    throw "Verified archive $($check.Path) missing or empty entry: $req"
+                }
+            }
+        } finally {
+            $archive.Dispose()
+        }
+    }
+
+    $bundleDir = Join-Path $distDir $bundleName
+    $webBundleDir = Join-Path $distDir $webBundleName
+    $zipPath = Join-Path $distDir $zipName
+    $webZipPath = Join-Path $distDir $webZipName
+
+    foreach ($p in @($bundleDir, $webBundleDir, $zipPath, $webZipPath)) {
+        if (Test-Path $p) {
+            Remove-Item -Recurse -Force $p
+        }
+    }
+
+    Move-Item -Force $stageBundleDir $bundleDir
+    Move-Item -Force $stageWebBundleDir $webBundleDir
+    Move-Item -Force $stageZipPath $zipPath
+    Move-Item -Force $stageWebZipPath $webZipPath
+} finally {
+    if (Test-Path $stageDir) {
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+    }
+}
 
 $zipSizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
 $webSizeMb = [math]::Round((Get-Item $webZipPath).Length / 1MB, 2)
+Write-Host "Built binary:     $exeSrc"
 Write-Host "Packaged offline: $zipPath ($zipSizeMb MB)"
 Write-Host "Packaged web:     $webZipPath ($webSizeMb MB)"

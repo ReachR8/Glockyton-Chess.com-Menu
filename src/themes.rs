@@ -258,5 +258,14 @@ mod tests {
             let pal = prefs.active_palette();
             assert!(pal.primary.a() > 0);
         }
+
+        // Half-transparent custom color saved via to_srgba_unmultiplied() should roundtrip without darkening
+        let selected = Color32::from_rgba_unmultiplied(200, 120, 80, 128);
+        prefs.theme_preset = ThemePreset::Custom;
+        prefs.custom_highlight = selected.to_srgba_unmultiplied();
+        let reopened = prefs.active_palette().highlight;
+        assert_eq!(reopened, selected);
+        assert!(prefs.custom_highlight[0].abs_diff(200) <= 1);
+        assert_eq!(prefs.custom_highlight[3], 128);
     }
 }

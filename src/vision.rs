@@ -251,12 +251,34 @@ pub fn capture_board_region(region: &BoardRegion) -> Result<RgbaImage, Box<dyn E
 /// Scans all connected monitors for an 8x8 chessboard and returns its screen bounding box.
 pub fn auto_detect_board() -> Result<BoardRegion, Box<dyn Error>> {
     let monitors = Monitor::all()?;
-    let mut best: Option<(BoardRegion, u32)> = None;
-
-    for monitor in monitors {
+    scan_monitors_with(monitors, |monitor| {
         let mon_x = monitor.x()?;
         let mon_y = monitor.y()?;
         let img = monitor.capture_image()?;
+        Ok((mon_x, mon_y, img))
+    })
+}
+
+fn scan_monitors_with<T, F>(
+    monitors: Vec<T>,
+    mut capture_fn: F,
+) -> Result<BoardRegion, Box<dyn Error>>
+where
+    F: FnMut(T) -> Result<(i32, i32, RgbaImage), Box<dyn Error>>,
+{
+    let mut best: Option<(BoardRegion, u32)> = None;
+    let mut captured_count = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for monitor in monitors {
+        let (mon_x, mon_y, img) = match capture_fn(monitor) {
+            Ok(data) => data,
+            Err(err) => {
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+        captured_count += 1;
         if let Some((local_region, score)) = auto_detect_board_in_image_scored(&img) {
             let global_region = BoardRegion {
                 x: mon_x + local_region.x,
@@ -270,8 +292,14 @@ pub fn auto_detect_board() -> Result<BoardRegion, Box<dyn Error>> {
         }
     }
 
-    best.map(|(r, _)| r)
-        .ok_or_else(|| "no chessboard detected on screen".into())
+    if let Some((region, _)) = best {
+        return Ok(region);
+    }
+    if captured_count == 0 {
+        let detail = last_error.unwrap_or_else(|| "no monitors available".to_string());
+        return Err(format!("no display could be captured ({detail})").into());
+    }
+    Err("no chessboard detected on screen".into())
 }
 
 /// Detects an 8x8 chessboard bounding box inside an arbitrary screen image.
@@ -1671,6 +1699,31 @@ mod tests {
         assert!((detected.y - by as i32).abs() <= 3, "y: {}", detected.y);
         assert!((detected.width as i32 - 800).abs() <= 6, "w: {}", detected.width);
         assert!((detected.height as i32 - 800).abs() <= 6, "h: {}", detected.height);
+
+        // Monitor 0 fails capture while Monitor 1 holds the desktop image -> still succeeds
+        let multi = scan_monitors_with(
+            vec![Err("display 0 disconnected"), Ok((1920, 0, desktop.clone()))],
+            |item| item.map_err(|e| e.into()),
+        )
+        .expect("should keep detection from healthy monitor");
+        assert_eq!(multi.x, 1920 + detected.x);
+        assert_eq!(multi.y, detected.y);
+
+        // All monitors failing differs from no-board-found
+        let cap_err = scan_monitors_with(vec![Err("access denied")], |item| {
+            item.map_err(|e: &str| e.into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(cap_err.contains("no display could be captured"), "{cap_err}");
+
+        let empty_img = RgbaImage::from_pixel(400, 400, Rgba([20, 20, 20, 255]));
+        let none_err = scan_monitors_with(vec![Ok((0, 0, empty_img))], |item| {
+            item.map_err(|e: &str| e.into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(none_err.contains("no chessboard detected"), "{none_err}");
     }
 
     #[test]

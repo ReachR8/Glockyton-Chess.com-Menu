@@ -15,13 +15,32 @@ mod vision;
 
 use std::process;
 
+fn show_startup_error(msg: &str) {
+    eprintln!("Error: {msg}");
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::{HSTRING, w};
+        let body = HSTRING::from(msg);
+        unsafe {
+            MessageBoxW(
+                None,
+                &body,
+                w!("Glockyton External Chess.com"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 fn main() {
     license::init_security_baseline();
     if license::is_environment_tampered() {
+        show_startup_error("Security environment check failed. Close any debuggers or reverse-engineering tools and relaunch.");
         process::exit(1);
     }
     if let Err(err) = run() {
-        eprintln!("Error: {}", err);
+        show_startup_error(&err.to_string());
         process::exit(1);
     }
 }

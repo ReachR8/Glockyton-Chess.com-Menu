@@ -158,7 +158,7 @@ pub struct CandidateLine {
     pub uci_move: String,
     pub eval: Option<EvalScore>,
     pub pv: Vec<String>,
-    pub depth: u8,
+    pub depth: u16,
 }
 
 /// Wrapper around a local Stockfish UCI child process.
@@ -239,17 +239,43 @@ impl StockfishEngine {
         self.stdin.flush()
     }
 
-    fn read_output(&mut self) -> io::Result<String> {
-        match self.output.recv_timeout(Duration::from_secs(30)) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof, "Stockfish closed its output",
-            )),
-            Err(RecvTimeoutError::Timeout) => {
-                let _ = self.child.kill();
-                Err(io::Error::new(io::ErrorKind::TimedOut, "Stockfish was silent for 30 seconds"))
+    fn read_output_cancellable(
+        &mut self,
+        stop_flag: Option<&AtomicBool>,
+        sent_stop: &mut bool,
+    ) -> io::Result<String> {
+        let silence_started = std::time::Instant::now();
+        loop {
+            if !*sent_stop && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                let _ = self.send_command("stop");
+                *sent_stop = true;
+            }
+            match self.output.recv_timeout(Duration::from_millis(80)) {
+                Ok(line) => return line,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = self.child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Stockfish closed its output",
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if silence_started.elapsed() >= Duration::from_secs(30) {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Stockfish was silent for 30 seconds",
+                        ));
+                    }
+                }
             }
         }
+    }
+
+    fn read_output(&mut self) -> io::Result<String> {
+        let mut ignored = false;
+        self.read_output_cancellable(None, &mut ignored)
     }
 
     fn wait_for(&mut self, expected: &str) -> io::Result<()> {
@@ -342,6 +368,16 @@ impl StockfishEngine {
         self.analyze_multipv_with_go(fen, &format!("go depth {}", depth), multipv, None)
     }
 
+    pub fn analyze_multipv_depth_cancellable(
+        &mut self,
+        fen: &str,
+        depth: u8,
+        multipv: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<Vec<CandidateLine>> {
+        self.analyze_multipv_with_go(fen, &format!("go depth {}", depth), multipv, stop_flag)
+    }
+
     fn analyze_multipv_with_go(
         &mut self,
         fen: &str,
@@ -365,12 +401,7 @@ impl StockfishEngine {
         let mut sent_stop = false;
 
         loop {
-            if !sent_stop && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                let _ = self.send_command("stop");
-                sent_stop = true;
-            }
-
-            let line = self.read_output()?;
+            let line = self.read_output_cancellable(stop_flag, &mut sent_stop)?;
 
             let trimmed = line.trim();
             if trimmed.starts_with("info ") {
@@ -411,6 +442,10 @@ impl StockfishEngine {
                         depth: 1,
                     });
                 }
+                out.truncate(target_pv as usize);
+                for (i, line) in out.iter_mut().enumerate() {
+                    line.rank = (i + 1) as u8;
+                }
                 return Ok(out);
             }
         }
@@ -438,7 +473,7 @@ impl StockfishEngine {
         on_pv: F,
     ) -> io::Result<AnalysisResult>
     where
-        F: FnMut(u8, &str, Option<EvalScore>),
+        F: FnMut(u16, &str, Option<EvalScore>),
     {
         self.analyze_with_go(
             fen,
@@ -452,6 +487,15 @@ impl StockfishEngine {
         self.analyze_with_go(fen, &format!("go depth {}", depth), None, |_, _, _| {})
     }
 
+    pub fn analyze_fen_depth_cancellable(
+        &mut self,
+        fen: &str,
+        depth: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<AnalysisResult> {
+        self.analyze_with_go(fen, &format!("go depth {}", depth), stop_flag, |_, _, _| {})
+    }
+
     fn analyze_with_go<F>(
         &mut self,
         fen: &str,
@@ -460,7 +504,7 @@ impl StockfishEngine {
         mut on_pv: F,
     ) -> io::Result<AnalysisResult>
     where
-        F: FnMut(u8, &str, Option<EvalScore>),
+        F: FnMut(u16, &str, Option<EvalScore>),
     {
         if fen.len() > 128 || !fen.is_ascii() || fen.bytes().any(|b| b < 0x20) {
             return Err(io::Error::new(
@@ -478,19 +522,18 @@ impl StockfishEngine {
         let mut sent_stop = false;
 
         loop {
-            if !sent_stop && stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                let _ = self.send_command("stop");
-                sent_stop = true;
-            }
-
-            let line = self.read_output()?;
+            let line = self.read_output_cancellable(stop_flag, &mut sent_stop)?;
 
             let trimmed = line.trim();
             if trimmed.starts_with("info ") {
                 if let Some(cand) = parse_info_line_multipv(trimmed) {
                     if cand.rank == 1 {
-                        evaluation = cand.eval;
-                        on_pv(cand.depth, &cand.uci_move, evaluation);
+                        if cand.eval.is_some() {
+                            evaluation = cand.eval;
+                        }
+                        if !self.limited_strength {
+                            on_pv(cand.depth, &cand.uci_move, evaluation);
+                        }
                         top_candidate_move = Some(cand.uci_move);
                         latest_pv = cand.pv;
                     }
@@ -500,7 +543,9 @@ impl StockfishEngine {
                         evaluation = score;
                     }
                     if let Some(ref pv) = pv_move {
-                        if let Some(d) = depth {
+                        if let Some(d) = depth
+                            && !self.limited_strength
+                        {
                             on_pv(d, pv, evaluation);
                         }
                         top_candidate_move = pv_move;
@@ -557,7 +602,7 @@ pub fn clamp_elo(rating: u16) -> u16 {
 /// Returns `None` on bound-only lines (`upperbound`/`lowerbound`) or lines missing `pv`.
 fn parse_info_line_multipv(line: &str) -> Option<CandidateLine> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    let mut depth: u8 = 0;
+    let mut depth: u16 = 0;
     let mut multipv: u8 = 1;
     let mut score: Option<EvalScore> = None;
     let mut pv: Vec<String> = Vec::new();
@@ -566,7 +611,7 @@ fn parse_info_line_multipv(line: &str) -> Option<CandidateLine> {
     while i < tokens.len() {
         match tokens[i] {
             "depth" if i + 1 < tokens.len() => {
-                if let Ok(d) = tokens[i + 1].parse::<u8>() {
+                if let Ok(d) = tokens[i + 1].parse::<u16>() {
                     depth = d;
                 }
                 i += 2;
@@ -623,7 +668,7 @@ fn parse_info_line_multipv(line: &str) -> Option<CandidateLine> {
 
 /// Parses a UCI `info` line for `depth <d>`, `score cp/mate <n>`, and the first move after `pv`.
 /// Ignores bound-only lines (`upperbound`/`lowerbound`) and secondary MultiPV lines (`multipv != 1`).
-fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<String>) {
+fn parse_info_line_full(line: &str) -> (Option<u16>, Option<EvalScore>, Option<String>) {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     let mut depth = None;
     let mut multipv: u8 = 1;
@@ -634,7 +679,7 @@ fn parse_info_line_full(line: &str) -> (Option<u8>, Option<EvalScore>, Option<St
     while i < tokens.len() {
         match tokens[i] {
             "depth" if i + 1 < tokens.len() => {
-                if let Ok(d) = tokens[i + 1].parse::<u8>() {
+                if let Ok(d) = tokens[i + 1].parse::<u16>() {
                     depth = Some(d);
                 }
                 i += 2;

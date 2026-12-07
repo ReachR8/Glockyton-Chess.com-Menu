@@ -3,7 +3,6 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEMPLATE_NAMES: [&str; 14] = [
     "wP",
@@ -92,15 +91,8 @@ fn main() {
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
     let root = Path::new(&manifest_dir);
 
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
     let mut seed_hasher = Sha256::new();
-    seed_hasher.update(b"glk-vault-build-v1:");
-    seed_hasher.update(now_nanos.to_le_bytes());
-    seed_hasher.update(std::process::id().to_le_bytes());
+    seed_hasher.update(b"glk-vault-build-v1:deterministic:");
 
     let mut template_blobs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(TEMPLATE_NAMES.len());
     for name in TEMPLATE_NAMES {
@@ -109,6 +101,7 @@ fn main() {
         let data = fs::read(&p).unwrap_or_else(|e| panic!("Missing template {}: {e}", p.display()));
         seed_hasher.update(name.as_bytes());
         seed_hasher.update(&(data.len() as u64).to_le_bytes());
+        seed_hasher.update(&data);
         template_blobs.push((name, data));
     }
 
@@ -117,6 +110,7 @@ fn main() {
         let data = fs::read(&bg_path).expect("read assets/menu_bg.jpg");
         seed_hasher.update(b"menu_bg");
         seed_hasher.update(&(data.len() as u64).to_le_bytes());
+        seed_hasher.update(&data);
         Some(data)
     } else {
         None

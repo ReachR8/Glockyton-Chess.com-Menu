@@ -67,7 +67,7 @@ impl ArrowShape {
             ArrowShape::Sleek => "Sleek",
             ArrowShape::Curved => "Curved",
             ArrowShape::Bold => "Bold",
-            ArrowShape::Minimal => "Minimal",
+            ArrowShape::Minimal => "Min",
         }
     }
 }
@@ -92,11 +92,11 @@ impl HighlightStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            HighlightStyle::FillAndBorder => "Fill+Border",
+            HighlightStyle::FillAndBorder => "Fill",
             HighlightStyle::CornerBrackets => "Corners",
             HighlightStyle::Ring => "Ring",
             HighlightStyle::SubtleTint => "Tint",
-            HighlightStyle::None => "None",
+            HighlightStyle::None => "Off",
         }
     }
 }

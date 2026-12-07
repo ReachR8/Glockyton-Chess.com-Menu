@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_SESSION_PATH: &str = "session.json";
 
@@ -122,22 +122,58 @@ fn decode_tool_name(enc: &[u8]) -> String {
 
 #[cfg(all(windows, not(debug_assertions)))]
 fn hash_critical_code() -> ([u8; 32], bool) {
-    let fns: [usize; 4] = [
-        reconstruct_verifying_key as *const () as usize,
-        verify_ed25519_sig as *const () as usize,
-        verify_payload_with_key as *const () as usize,
-        LicenseSession::verify_live_lease as *const () as usize,
-    ];
-    let mut hasher = Sha256::new();
-    let mut patched = false;
-    for addr in fns {
-        let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, 48) };
-        if matches!(slice[0], 0xCC | 0xC3 | 0xE9 | 0xEB) {
-            patched = true;
-        }
-        hasher.update(slice);
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
+        return ([0u8; 32], true);
+    };
+    let base = hmod.0 as *const u8;
+    if base.is_null() {
+        return ([0u8; 32], true);
     }
-    (hasher.finalize().into(), patched)
+
+    unsafe {
+        let read_u16 = |off: usize| -> u16 {
+            u16::from_le_bytes(*(base.add(off) as *const [u8; 2]))
+        };
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes(*(base.add(off) as *const [u8; 4]))
+        };
+
+        if read_u16(0) != 0x5A4D {
+            return ([0u8; 32], true);
+        }
+        let e_lfanew = read_u32(0x3C) as usize;
+        if !(0x40..=0x1000).contains(&e_lfanew) || read_u32(e_lfanew) != 0x0000_4550 {
+            return ([0u8; 32], true);
+        }
+        let num_sections = read_u16(e_lfanew + 6) as usize;
+        let opt_hdr_size = read_u16(e_lfanew + 20) as usize;
+        if opt_hdr_size < 64 {
+            return ([0u8; 32], true);
+        }
+        let size_of_image = read_u32(e_lfanew + 24 + 56) as usize;
+        let sec_table = e_lfanew + 24 + opt_hdr_size;
+        if sec_table + num_sections * 40 > size_of_image {
+            return ([0u8; 32], true);
+        }
+
+        for i in 0..num_sections {
+            let sec = sec_table + i * 40;
+            let name = std::slice::from_raw_parts(base.add(sec), 8);
+            if name.starts_with(b".text") {
+                let vsize = read_u32(sec + 8) as usize;
+                let vaddr = read_u32(sec + 12) as usize;
+                if vaddr > 0 && vsize > 0 && vaddr + vsize <= size_of_image {
+                    let text_slice = std::slice::from_raw_parts(base.add(vaddr), vsize);
+                    let mut hasher = Sha256::new();
+                    hasher.update(text_slice);
+                    return (hasher.finalize().into(), false);
+                }
+            }
+        }
+    }
+    ([0u8; 32], true)
 }
 
 pub fn init_security_baseline() {
@@ -312,15 +348,31 @@ impl LicenseSession {
         }
         let vk = reconstruct_verifying_key().map_err(|e| e.message().to_string())?;
         let hwid = compute_hwid();
-        verify_payload_with_key(
+        let verified = verify_payload_with_key(
             &self.raw_payload,
             &self.raw_signature,
             &hwid,
             &self.verified_nonce,
             &vk,
         )
-        .map(|_| ())
-        .map_err(|e| e.message().to_string())
+        .map_err(|e| e.message().to_string())?;
+        if !self.matches_verified(&verified) {
+            return Err("Session state tamper detected.".to_string());
+        }
+        Ok(())
+    }
+
+    fn matches_verified(&self, verified: &LicenseSession) -> bool {
+        verified.username == self.username
+            && verified.tier == self.tier
+            && verified.tier_label == self.tier_label
+            && verified.max_elo == self.max_elo
+            && verified.max_movetime_ms == self.max_movetime_ms
+            && verified.allow_auto_detect == self.allow_auto_detect
+            && verified.expires_at == self.expires_at
+            && verified.lease_expires_at == self.lease_expires_at
+            && verified.server_time == self.server_time
+            && verified.session_id == self.session_id
     }
 
     pub fn remaining_label(&self) -> String {
@@ -755,21 +807,24 @@ pub fn login_account_online(
     let verifying_key = reconstruct_verifying_key()?;
     let mut url = decode_url(&URL_LOGIN_ENC, 0x5A);
 
-    let req_body = serde_json::json!({
-        "username": uname,
-        "password": password,
-        "hwid": hwid,
-        "nonce": nonce,
-        "app_version": env!("CARGO_PKG_VERSION"),
-    })
-    .to_string();
+    let req_body = Zeroizing::new(
+        serde_json::json!({
+            "username": uname,
+            "password": password,
+            "hwid": hwid,
+            "nonce": nonce,
+            "app_version": env!("CARGO_PKG_VERSION"),
+        })
+        .to_string(),
+    );
 
     let agent = build_direct_agent();
     let resp_res = agent
         .post(&url)
         .header("User-Agent", "GlockytonExternal/1.0")
         .header("Content-Type", "application/json")
-        .send(req_body);
+        .send(req_body.as_str());
+    drop(req_body);
     url.zeroize();
 
     let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
@@ -818,21 +873,24 @@ pub fn refresh_session_online(
     let verifying_key = reconstruct_verifying_key()?;
     let mut url = decode_url(&URL_REFRESH_ENC, 0x73);
 
-    let req_body = serde_json::json!({
-        "username": username.trim(),
-        "session_token": session_token.trim(),
-        "session_id": session_id.trim(),
-        "hwid": hwid,
-        "nonce": nonce,
-    })
-    .to_string();
+    let req_body = Zeroizing::new(
+        serde_json::json!({
+            "username": username.trim(),
+            "session_token": session_token.trim(),
+            "session_id": session_id.trim(),
+            "hwid": hwid,
+            "nonce": nonce,
+        })
+        .to_string(),
+    );
 
     let agent = build_direct_agent();
     let resp_res = agent
         .post(&url)
         .header("User-Agent", "GlockytonExternal/1.0")
         .header("Content-Type", "application/json")
-        .send(req_body);
+        .send(req_body.as_str());
+    drop(req_body);
     url.zeroize();
 
     let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
@@ -877,21 +935,24 @@ pub fn fetch_paid_openings_online(
     let verifying_key = reconstruct_verifying_key()?;
     let mut url = decode_url(&URL_BOOK_ENC, 0xA5);
 
-    let req_body = serde_json::json!({
-        "username": username.trim(),
-        "session_token": session_token.trim(),
-        "session_id": session_id.trim(),
-        "hwid": hwid,
-        "nonce": nonce,
-    })
-    .to_string();
+    let req_body = Zeroizing::new(
+        serde_json::json!({
+            "username": username.trim(),
+            "session_token": session_token.trim(),
+            "session_id": session_id.trim(),
+            "hwid": hwid,
+            "nonce": nonce,
+        })
+        .to_string(),
+    );
 
     let agent = build_direct_agent();
     let resp_res = agent
         .post(&url)
         .header("User-Agent", "GlockytonExternal/1.0")
         .header("Content-Type", "application/json")
-        .send(req_body);
+        .send(req_body.as_str());
+    drop(req_body);
     url.zeroize();
 
     let mut resp = resp_res.map_err(|e| LicenseError::Network(format!("Connection failed: {e}")))?;
@@ -986,6 +1047,11 @@ mod tests {
         assert_eq!(session.max_elo, 1600);
         assert_eq!(session.max_movetime_ms, 1000);
         assert!(!session.allow_auto_detect);
+        assert!(session.matches_verified(&session));
+
+        let mut mutated = session.clone();
+        mutated.max_elo = 3190;
+        assert!(!mutated.matches_verified(&session));
 
         let tampered = payload.replace("1600", "3190");
         assert!(matches!(

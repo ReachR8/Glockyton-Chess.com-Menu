@@ -72,6 +72,7 @@ enum QuickTempo {
 }
 
 struct LicenseCheckResult {
+    generation: u64,
     saved_session: Option<SavedSession>,
     is_heartbeat: bool,
     result: Result<LicenseSession, LicenseError>,
@@ -131,6 +132,10 @@ pub struct ChessCoachApp {
     paid_openings: Vec<RuntimeOpening>,
     opening_search_query: String,
     opening_side_filter: Option<PlayerColor>,
+    openings_cache_query: String,
+    openings_cache_side: Option<PlayerColor>,
+    openings_cache_len: usize,
+    openings_cache: Vec<RuntimeOpening>,
     config: VisionConfig,
     watching: bool,
     show_overlay: bool,
@@ -140,6 +145,7 @@ pub struct ChessCoachApp {
     snip_start: Option<Pos2>,
     snip_current: Option<Pos2>,
     stop_flag: Option<Arc<AtomicBool>>,
+    worker_handles: Vec<thread::JoinHandle<()>>,
     overlay_state: Arc<Mutex<OverlayState>>,
     bg_texture: Option<TextureHandle>,
     bg_checked: bool,
@@ -150,10 +156,11 @@ pub struct ChessCoachApp {
     password_input: String,
     license_status: String,
     license_checking: bool,
+    auth_generation: u64,
     license_rx: Option<mpsc::Receiver<LicenseCheckResult>>,
     stockfish_downloading: bool,
     stockfish_rx: Option<mpsc::Receiver<Result<(), String>>>,
-    last_heartbeat_at: Option<Instant>,
+    next_heartbeat_at: Option<Instant>,
     heartbeat_failures: u8,
     max_elo_shared: Arc<AtomicU16>,
     max_movetime_shared: Arc<AtomicU16>,
@@ -204,6 +211,7 @@ impl Default for ChessCoachApp {
                         _ => None,
                     };
                     let _ = tx.send(LicenseCheckResult {
+                        generation: 0,
                         saved_session: Some(s_clone),
                         is_heartbeat: false,
                         result,
@@ -239,6 +247,10 @@ impl Default for ChessCoachApp {
             paid_openings,
             opening_search_query: String::new(),
             opening_side_filter: None,
+            openings_cache_query: String::new(),
+            openings_cache_side: None,
+            openings_cache_len: 0,
+            openings_cache: Vec::new(),
             config,
             watching: false,
             show_overlay: false,
@@ -248,6 +260,7 @@ impl Default for ChessCoachApp {
             snip_start: None,
             snip_current: None,
             stop_flag: None,
+            worker_handles: Vec::new(),
             overlay_state: Arc::new(Mutex::new(OverlayState {
                 status: "Ready".to_string(),
                 ..Default::default()
@@ -261,10 +274,11 @@ impl Default for ChessCoachApp {
             password_input: String::new(),
             license_status,
             license_checking,
+            auth_generation: 0,
             license_rx,
             stockfish_downloading: false,
             stockfish_rx: None,
-            last_heartbeat_at: None,
+            next_heartbeat_at: None,
             heartbeat_failures: 0,
             max_elo_shared: Arc::new(AtomicU16::new(1600)),
             max_movetime_shared: Arc::new(AtomicU16::new(1000)),
@@ -278,6 +292,8 @@ impl ChessCoachApp {
             password.zeroize();
             return;
         }
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let auth_gen = self.auth_generation;
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         self.license_checking = true;
@@ -308,6 +324,7 @@ impl ChessCoachApp {
                 Err(e) => (Err(e), None, None),
             };
             let _ = tx.send(LicenseCheckResult {
+                generation: auth_gen,
                 saved_session,
                 is_heartbeat: false,
                 result,
@@ -324,6 +341,7 @@ impl ChessCoachApp {
         let Some(saved) = self.saved_session.clone() else {
             return;
         };
+        let auth_gen = self.auth_generation;
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         self.license_checking = true;
@@ -346,6 +364,7 @@ impl ChessCoachApp {
                 _ => None,
             };
             let _ = tx.send(LicenseCheckResult {
+                generation: auth_gen,
                 saved_session: Some(saved),
                 is_heartbeat: true,
                 result,
@@ -427,11 +446,36 @@ impl ChessCoachApp {
         }
     }
 
+    fn filtered_openings(&mut self) -> &[RuntimeOpening] {
+        let dirty = self.openings_cache_len != self.paid_openings.len()
+            || self.openings_cache_side != self.opening_side_filter
+            || self.openings_cache_query != self.opening_search_query;
+        if dirty {
+            self.openings_cache = openings::search_openings(
+                &self.paid_openings,
+                &self.opening_search_query,
+                self.opening_side_filter,
+            )
+            .into_iter()
+            .cloned()
+            .collect();
+            self.openings_cache_query = self.opening_search_query.clone();
+            self.openings_cache_side = self.opening_side_filter;
+            self.openings_cache_len = self.paid_openings.len();
+        }
+        &self.openings_cache
+    }
+
     fn lock_session(&mut self, reason: String, clear_saved: bool) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.license_rx = None;
+        self.license_checking = false;
         self.stop_watching();
         self.calibrating = false;
         self.active_tab = MainTab::Play;
         self.paid_openings = vec![engine_best_opening()];
+        self.openings_cache.clear();
+        self.openings_cache_len = 0;
         if let Ok(mut guard) = self.opening_shared.lock() {
             guard.allow_openings = false;
             guard.openings = vec![engine_best_opening()];
@@ -442,7 +486,7 @@ impl ChessCoachApp {
         self.license_session = None;
         self.saved_session = None;
         self.password_input.zeroize();
-        self.last_heartbeat_at = None;
+        self.next_heartbeat_at = None;
         self.heartbeat_failures = 0;
         self.license_status = reason;
         if clear_saved {
@@ -451,7 +495,13 @@ impl ChessCoachApp {
     }
 
     fn start_watching(&mut self, ctx: &egui::Context) {
-        if self.watching || self.stockfish_downloading {
+        if self.watching {
+            return;
+        }
+        if !self.worker_handles.is_empty() {
+            self.stop_watching();
+        }
+        if self.stockfish_downloading {
             return;
         }
         let Some(ref session) = self.license_session else {
@@ -503,7 +553,91 @@ impl ChessCoachApp {
             st.status = "Watching board...".to_string();
         }
 
-        thread::spawn(move || {
+        // Dedicated non-blocking worker for Paid-only Move Ratings (Brilliant to Blunder)
+        let (rating_tx, rating_rx) = mpsc::channel::<(String, bool)>();
+        let rating_stop = Arc::clone(&stop_clone);
+        let rating_prefs = Arc::clone(&prefs_shared);
+        let rating_license = Arc::clone(&license_shared);
+        let rating_overlay = Arc::clone(&overlay_state);
+        let rating_ctx = ctx_clone.clone();
+        let player_color = config.player_color;
+
+        let rating_handle = thread::spawn(move || {
+            let mut analyzer = MoveAnalyzer::new(player_color);
+            let mut bg_stockfish: Option<StockfishEngine> = None;
+
+            while let Ok((fen, is_book)) = rating_rx.recv() {
+                if rating_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let is_paid = rating_license
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.tier != "lite_1d"))
+                    .unwrap_or(false);
+                let ratings_on = rating_prefs
+                    .lock()
+                    .ok()
+                    .map(|p| p.move_ratings_enabled)
+                    .unwrap_or(false);
+
+                if !is_paid || !ratings_on {
+                    analyzer.sync_fen(&fen);
+                    continue;
+                }
+
+                if bg_stockfish.is_none() {
+                    if let Ok(mut sf) = StockfishEngine::spawn() {
+                        if sf.init_uci().is_ok() {
+                            let _ = sf.configure_resources(2, 64);
+                            bg_stockfish = Some(sf);
+                        }
+                    }
+                }
+
+                if let Some(ref mut sf) = bg_stockfish {
+                    let analysis = match analyzer.process_fen_with_book(
+                        &fen,
+                        sf,
+                        is_book,
+                        Some(rating_stop.as_ref()),
+                    ) {
+                        Ok(Some(analysis)) => analysis,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            bg_stockfish = None;
+                            continue;
+                        }
+                    };
+                    let dest = analysis
+                        .played_move
+                        .as_deref()
+                        .and_then(|m| m.get(2..4))
+                        .unwrap_or("")
+                        .to_string();
+                    if let Ok(mut st) = rating_overlay.lock() {
+                        if rating_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        st.rating_summary.record(analysis.rating, analysis.accuracy);
+                        st.last_rating = Some((
+                            analysis.rating,
+                            dest,
+                            analysis.cp_loss,
+                            Instant::now() + MOVE_RATING_DISPLAY_DURATION,
+                        ));
+                    }
+                    rating_ctx.request_repaint();
+                    rating_ctx.request_repaint_of(ViewportId::from_hash_of(
+                        "chess_board_overlay",
+                    ));
+                }
+            }
+        });
+        self.worker_handles.push(rating_handle);
+
+        let watch_handle = thread::spawn(move || {
             let mut stockfish = match StockfishEngine::spawn() {
                 Ok(sf) => sf,
                 Err(err) => {
@@ -533,89 +667,6 @@ impl ChessCoachApp {
                 .load(Ordering::Relaxed)
                 .min(max_elo_shared.load(Ordering::Relaxed));
             let _ = stockfish.set_elo(applied_elo.max(MIN_ELO));
-
-            // Dedicated non-blocking worker for Paid-only Move Ratings (Brilliant to Blunder)
-            let (rating_tx, rating_rx) = mpsc::channel::<(String, bool)>();
-            let rating_stop = Arc::clone(&stop_clone);
-            let rating_prefs = Arc::clone(&prefs_shared);
-            let rating_license = Arc::clone(&license_shared);
-            let rating_overlay = Arc::clone(&overlay_state);
-            let rating_ctx = ctx_clone.clone();
-            let player_color = config.player_color;
-
-            thread::spawn(move || {
-                let mut analyzer = MoveAnalyzer::new(player_color);
-                let mut bg_stockfish: Option<StockfishEngine> = None;
-
-                while let Ok((fen, is_book)) = rating_rx.recv() {
-                    if rating_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let is_paid = rating_license
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|s| s.tier != "lite_1d"))
-                        .unwrap_or(false);
-                    let ratings_on = rating_prefs
-                        .lock()
-                        .ok()
-                        .map(|p| p.move_ratings_enabled)
-                        .unwrap_or(false);
-
-                    if !is_paid || !ratings_on {
-                        analyzer.sync_fen(&fen);
-                        continue;
-                    }
-
-                    if bg_stockfish.is_none() {
-                        if let Ok(mut sf) = StockfishEngine::spawn() {
-                            if sf.init_uci().is_ok() {
-                                let _ = sf.configure_resources(2, 64);
-                                bg_stockfish = Some(sf);
-                            }
-                        }
-                    }
-
-                    if let Some(ref mut sf) = bg_stockfish {
-                        let analysis = match analyzer.process_fen_with_book(&fen, sf, is_book) {
-                            Ok(Some(analysis)) => analysis,
-                            Ok(None) => continue,
-                            Err(_) => {
-                                bg_stockfish = None;
-                                continue;
-                            }
-                        };
-                        {
-                            let dest = analysis
-                                .played_move
-                                .as_deref()
-                                .and_then(|m| m.get(2..4))
-                                .unwrap_or("")
-                                .to_string();
-                            if let Ok(mut st) = rating_overlay.lock() {
-                                if rating_stop.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                st.rating_summary.record(analysis.rating, analysis.accuracy);
-                                if st.current_fen.as_deref() != Some(&fen) {
-                                    continue;
-                                }
-                                st.last_rating = Some((
-                                    analysis.rating,
-                                    dest,
-                                    analysis.cp_loss,
-                                    Instant::now() + MOVE_RATING_DISPLAY_DURATION,
-                                ));
-                            }
-                            rating_ctx.request_repaint();
-                            rating_ctx.request_repaint_of(ViewportId::from_hash_of(
-                                "chess_board_overlay",
-                            ));
-                        }
-                    }
-                }
-            });
 
             let mut tracker = BoardTracker::new(config, templates);
             let mut game_state = GameState::new();
@@ -717,11 +768,15 @@ impl ChessCoachApp {
                 }
             }
         });
+        self.worker_handles.push(watch_handle);
     }
 
     fn stop_watching(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
+        }
+        for handle in self.worker_handles.drain(..) {
+            let _ = handle.join();
         }
         self.watching = false;
         self.show_overlay = false;
@@ -1050,11 +1105,16 @@ impl ChessCoachApp {
         let prefs = effective_prefs_for_tier(&self.prefs, is_paid);
         let pal = prefs.active_palette();
 
-        let eval_bar_outer_w = if prefs.show_eval_bar && region.x >= 20 {
-            18.0_f32
+        let eval_bar_log_w = if prefs.show_eval_bar {
+            let has_left_room = Monitor::from_point(region.x, region.y)
+                .and_then(|m| m.x())
+                .map(|mon_x| region.x - mon_x >= (18.0 * ppp).ceil() as i32)
+                .unwrap_or(region.x >= 20);
+            if has_left_room { 18.0_f32 } else { 0.0_f32 }
         } else {
             0.0_f32
         };
+        let eval_bar_outer_w = eval_bar_log_w * ppp;
         let vp_x_phys = region.x as f32 - eval_bar_outer_w;
         let vp_y_phys = region.y as f32;
         let vp_x_log = vp_x_phys / ppp;
@@ -1183,6 +1243,7 @@ impl ChessCoachApp {
 
                     let mut hovered_arrow = false;
                     let mut hover_anchor = rect.center();
+                    let mut cursor_over_board = false;
 
                     // Primary best move arrow + square highlights
                     if let Some(ref uci) = best_move {
@@ -1222,6 +1283,7 @@ impl ChessCoachApp {
 
                             if prefs.explain_mode {
                                 if let Some(cursor) = cursor_in_overlay(vp_x_log, vp_y_log, ppp) {
+                                    cursor_over_board = rect.expand(24.0).contains(cursor);
                                     if dist_to_segment(cursor, from, to) <= 22.0
                                         || dst_rect.expand(4.0).contains(cursor)
                                     {
@@ -1280,8 +1342,10 @@ impl ChessCoachApp {
                             }
                         }
 
-                        if prefs.explain_mode || prefs.effect_pulse {
+                        if prefs.effect_pulse || (prefs.explain_mode && (hovered_arrow || cursor_over_board)) {
                             ui.ctx().request_repaint_after(Duration::from_millis(40));
+                        } else if prefs.explain_mode {
+                            ui.ctx().request_repaint_after(Duration::from_millis(250));
                         }
                     }
 
@@ -1403,45 +1467,52 @@ impl eframe::App for ChessCoachApp {
             match rx.try_recv() {
                 Ok(outcome) => {
                     self.license_checking = false;
-                    match outcome.result {
-                        Ok(session) => {
-                            if let Some(ref saved) = outcome.saved_session {
-                                let _ = license::save_session(saved);
-                                self.saved_session = Some(saved.clone());
-                            }
-                            if let Some(book) = outcome.paid_openings {
-                                self.paid_openings = book;
-                            }
-                            self.apply_license_limits(&session);
-                            self.sync_opening_runtime(session.tier != "lite_1d");
-                            if let Ok(mut guard) = self.license_shared.lock() {
-                                *guard = Some(session.clone());
-                            }
-                            self.password_input.clear();
-                            self.license_session = Some(session);
-                            self.last_heartbeat_at = Some(Instant::now());
-                            self.heartbeat_failures = 0;
-                            self.license_status.clear();
-                            if !outcome.is_heartbeat {
-                                self.ensure_stockfish_async(&ctx);
-                            }
-                        }
-                        Err(LicenseError::Rejected(msg)) => {
-                            self.lock_session(msg, true);
-                        }
-                        Err(LicenseError::Network(msg)) => {
-                            if outcome.is_heartbeat && self.license_session.is_some() {
-                                self.heartbeat_failures = self.heartbeat_failures.saturating_add(1);
-                                self.last_heartbeat_at = Some(Instant::now());
-                                if self.heartbeat_failures >= 3 {
-                                    self.lock_session(
-                                        "License heartbeat failed repeatedly. Reconnect and reactivate."
-                                            .to_string(),
-                                        false,
-                                    );
+                    if outcome.generation == self.auth_generation {
+                        match outcome.result {
+                            Ok(session) => {
+                                if let Some(ref saved) = outcome.saved_session {
+                                    let _ = license::save_session(saved);
+                                    self.saved_session = Some(saved.clone());
                                 }
-                            } else {
-                                self.license_status = msg;
+                                if let Some(book) = outcome.paid_openings {
+                                    self.paid_openings = book;
+                                    self.openings_cache_len = 0;
+                                }
+                                self.apply_license_limits(&session);
+                                self.sync_opening_runtime(session.tier != "lite_1d");
+                                if let Ok(mut guard) = self.license_shared.lock() {
+                                    *guard = Some(session.clone());
+                                }
+                                self.password_input.zeroize();
+                                self.license_session = Some(session);
+                                self.next_heartbeat_at =
+                                    Some(Instant::now() + LICENSE_HEARTBEAT_INTERVAL);
+                                self.heartbeat_failures = 0;
+                                self.license_status.clear();
+                                if !outcome.is_heartbeat {
+                                    self.ensure_stockfish_async(&ctx);
+                                }
+                            }
+                            Err(LicenseError::Rejected(msg)) => {
+                                self.lock_session(msg, true);
+                            }
+                            Err(LicenseError::Network(msg)) => {
+                                if outcome.is_heartbeat && self.license_session.is_some() {
+                                    self.heartbeat_failures =
+                                        self.heartbeat_failures.saturating_add(1);
+                                    if self.heartbeat_failures >= 3 {
+                                        self.lock_session(
+                                            "License heartbeat failed repeatedly. Reconnect and reactivate."
+                                                .to_string(),
+                                            false,
+                                        );
+                                    } else {
+                                        self.next_heartbeat_at =
+                                            Some(Instant::now() + Duration::from_secs(15));
+                                    }
+                                } else {
+                                    self.license_status = msg;
+                                }
                             }
                         }
                     }
@@ -1493,12 +1564,15 @@ impl eframe::App for ChessCoachApp {
                 let clear = session.expires_at.is_some_and(|e| session.effective_now() >= e);
                 self.lock_session("Session expired. Sign in again.".to_string(), clear);
             } else if !self.license_checking
-                && self
-                    .last_heartbeat_at
-                    .is_some_and(|t| t.elapsed() >= LICENSE_HEARTBEAT_INTERVAL)
+                && let Some(deadline) = self.next_heartbeat_at
             {
-                let need_book = session.tier != "lite_1d" && self.paid_openings.len() <= 1;
-                self.begin_session_refresh(&ctx, need_book);
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    let need_book = session.tier != "lite_1d" && self.paid_openings.len() <= 1;
+                    self.begin_session_refresh(&ctx, need_book);
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
             }
         }
 
@@ -1928,7 +2002,7 @@ impl eframe::App for ChessCoachApp {
                                     QuickTempo::Blitz => (100u16, TempoPreset::Blitz),
                                     QuickTempo::Rapid => (500u16, TempoPreset::Rapid),
                                 };
-                                self.movetime_ms = ms.min(session.max_movetime_ms.max(500));
+                                self.movetime_ms = ms.min(session.max_movetime_ms);
                                 self.movetime_shared
                                     .store(self.movetime_ms, Ordering::Relaxed);
                                 self.prefs.tempo = tempo;
@@ -1944,7 +2018,7 @@ impl eframe::App for ChessCoachApp {
                         let tile_sz = Vec2::new(tile_w, 60.0);
                         ui.horizontal(|ui| {
                             let h_sub = if self.prefs.human_play {
-                                "Active · Natural".to_string()
+                                format!("Active · {}", self.prefs.tempo.label())
                             } else {
                                 "Pure Engine".to_string()
                             };
@@ -2217,21 +2291,22 @@ impl eframe::App for ChessCoachApp {
                                     }
 
                                     ui.add_space(8.0);
-                                    let matches: Vec<RuntimeOpening> = openings::search_openings(
-                                        &self.paid_openings,
-                                        &self.opening_search_query,
-                                        self.opening_side_filter,
-                                    )
-                                    .into_iter()
-                                    .cloned()
-                                    .collect();
+                                    let target_color_for_both = self.config.player_color;
+                                    let active_white_id = self.opening_prefs.white_opening_id.clone();
+                                    let active_black_id = self.opening_prefs.black_opening_id.clone();
+                                    let active_curr_id = self
+                                        .opening_prefs
+                                        .id_for(target_color_for_both)
+                                        .to_string();
+                                    let mut clicked_opening: Option<RuntimeOpening> = None;
 
+                                    let matches_empty = self.filtered_openings().is_empty();
                                     let scroll_h = (ui.available_height() - 10.0).max(180.0);
                                     egui::ScrollArea::vertical()
                                         .max_height(scroll_h)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
-                                            if matches.is_empty() {
+                                            if matches_empty {
                                                 ui.label(
                                                     egui::RichText::new(
                                                         "No matching openings found.",
@@ -2240,21 +2315,11 @@ impl eframe::App for ChessCoachApp {
                                                     .color(ui_pal.muted),
                                                 );
                                             }
-                                            for spec in matches {
+                                            for spec in self.filtered_openings() {
                                                 let is_selected = match spec.side {
-                                                    OpeningSide::White => {
-                                                        self.opening_prefs.white_opening_id
-                                                            == spec.id
-                                                    }
-                                                    OpeningSide::Black => {
-                                                        self.opening_prefs.black_opening_id
-                                                            == spec.id
-                                                    }
-                                                    OpeningSide::Both => {
-                                                        self.opening_prefs
-                                                            .id_for(self.config.player_color)
-                                                            == spec.id
-                                                    }
+                                                    OpeningSide::White => active_white_id == spec.id,
+                                                    OpeningSide::Black => active_black_id == spec.id,
+                                                    OpeningSide::Both => active_curr_id == spec.id,
                                                 };
                                                 let stroke_color = if is_selected {
                                                     ui_pal.accent
@@ -2348,31 +2413,32 @@ impl eframe::App for ChessCoachApp {
                                                     .interact(egui::Sense::click());
 
                                                 if resp.clicked() {
-                                                    let target_color = match spec.side {
-                                                        OpeningSide::White => PlayerColor::White,
-                                                        OpeningSide::Black => PlayerColor::Black,
-                                                        OpeningSide::Both => {
-                                                            self.config.player_color
-                                                        }
-                                                    };
-                                                    self.opening_prefs
-                                                        .set_for(target_color, &spec.id);
-                                                    let saved = self.opening_prefs.save();
-                                                    self.sync_opening_runtime(true);
-                                                    if let Ok(mut st) = self.overlay_state.lock() {
-                                                        let side_name = match target_color {
-                                                            PlayerColor::White => "White",
-                                                            PlayerColor::Black => "Black",
-                                                        };
-                                                        st.status = match saved {
-                                                            Ok(()) => format!("{} opening: {}", side_name, spec.name),
-                                                            Err(err) => format!("Opening selected for this session. Save failed: {err}"),
-                                                        };
-                                                    }
+                                                    clicked_opening = Some(spec.clone());
                                                 }
                                                 ui.add_space(5.0);
                                             }
                                         });
+
+                                    if let Some(spec) = clicked_opening {
+                                        let target_color = match spec.side {
+                                            OpeningSide::White => PlayerColor::White,
+                                            OpeningSide::Black => PlayerColor::Black,
+                                            OpeningSide::Both => self.config.player_color,
+                                        };
+                                        self.opening_prefs.set_for(target_color, &spec.id);
+                                        let saved = self.opening_prefs.save();
+                                        self.sync_opening_runtime(true);
+                                        if let Ok(mut st) = self.overlay_state.lock() {
+                                            let side_name = match target_color {
+                                                PlayerColor::White => "White",
+                                                PlayerColor::Black => "Black",
+                                            };
+                                            st.status = match saved {
+                                                Ok(()) => format!("{} opening: {}", side_name, spec.name),
+                                                Err(err) => format!("Opening selected for this session. Save failed: {err}"),
+                                            };
+                                        }
+                                    }
                                 },
                             );
                         }
@@ -2420,6 +2486,7 @@ impl eframe::App for ChessCoachApp {
                                                 .color(ui_pal.muted),
                                         );
                                         ui.add_space(8.0);
+                                        let cell_w = ((ui.available_width() - 8.0) * 0.5).max(120.0);
                                         egui::Grid::new("theme_grid")
                                             .num_columns(2)
                                             .spacing(Vec2::new(8.0, 7.0))
@@ -2444,9 +2511,6 @@ impl eframe::App for ChessCoachApp {
                                                     );
                                                     let c_bg = preview.bg_base;
 
-                                                    let cell_w =
-                                                        ((ui.available_width() - 8.0) * 0.5)
-                                                            .max(120.0);
                                                     let (rect, resp) = ui.allocate_exact_size(
                                                         Vec2::new(cell_w, 36.0),
                                                         egui::Sense::click(),
@@ -2587,15 +2651,10 @@ impl eframe::App for ChessCoachApp {
                                         );
                                         ui.add_space(6.0);
                                         let mut shape = self.prefs.arrow_shape;
+                                        let shape_opts = ArrowShape::ALL.map(|s| (s, s.label()));
                                         if ui_widgets::segmented_pills(
                                             ui,
-                                            &[
-                                                (ArrowShape::Classic, "Classic"),
-                                                (ArrowShape::Sleek, "Sleek"),
-                                                (ArrowShape::Curved, "Curved"),
-                                                (ArrowShape::Bold, "Bold"),
-                                                (ArrowShape::Minimal, "Min"),
-                                            ],
+                                            &shape_opts,
                                             &mut shape,
                                             &ui_pal,
                                             30.0,
@@ -2613,15 +2672,10 @@ impl eframe::App for ChessCoachApp {
                                         );
                                         ui.add_space(6.0);
                                         let mut hl = self.prefs.highlight_style;
+                                        let hl_opts = HighlightStyle::ALL.map(|s| (s, s.label()));
                                         if ui_widgets::segmented_pills(
                                             ui,
-                                            &[
-                                                (HighlightStyle::FillAndBorder, "Fill"),
-                                                (HighlightStyle::CornerBrackets, "Corners"),
-                                                (HighlightStyle::Ring, "Ring"),
-                                                (HighlightStyle::SubtleTint, "Tint"),
-                                                (HighlightStyle::None, "Off"),
-                                            ],
+                                            &hl_opts,
                                             &mut hl,
                                             &ui_pal,
                                             30.0,
@@ -2771,10 +2825,15 @@ impl eframe::App for ChessCoachApp {
 
         if self.license_session.is_some() {
             if self.calibrating {
+                self.overlay_excluded_from_capture = false;
                 self.render_snip_calibrator(&ctx);
             } else if self.show_overlay {
                 self.render_overlay(&ctx);
+            } else {
+                self.overlay_excluded_from_capture = false;
             }
+        } else {
+            self.overlay_excluded_from_capture = false;
         }
         if let Some((deadline, _)) = &self.pending_prefs {
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -3052,6 +3111,7 @@ fn handle_settled_fen(
     let mut candidate_streak: u8 = 0;
     let mut last_update_at: Option<Instant> = None;
 
+    let _ = stockfish.set_limit_strength(applied_elo < engine::MAX_ELO);
     let analysis_res = stockfish.analyze_fen_movetime_streaming(
         &fen,
         movetime_ms,

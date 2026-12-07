@@ -856,10 +856,15 @@ impl TemplateSet {
         let mut best_diff = f32::INFINITY;
 
         for (&label, tmpl) in &self.templates {
+            let mut diff = shifted_normalized_diff(&live, tmpl, best_diff);
             if matches!(label, SquareLabel::EmptyLight | SquareLabel::EmptyDark) {
-                continue;
+                let is_light = live.bg_luma >= self.empty_luma_midpoint;
+                if (is_light && label != SquareLabel::EmptyLight)
+                    || (!is_light && label != SquareLabel::EmptyDark)
+                {
+                    diff += 0.05;
+                }
             }
-            let diff = shifted_normalized_diff(&live, tmpl, best_diff);
             if diff < best_diff {
                 best_diff = diff;
                 best_label = label;
@@ -1043,6 +1048,7 @@ pub struct GameState {
     white_queen_side: bool,
     black_king_side: bool,
     black_queen_side: bool,
+    revoke_streaks: [u8; 4],
     en_passant: Option<String>,
     prev_board: Option<[[Option<char>; 8]; 8]>,
 }
@@ -1054,6 +1060,7 @@ impl GameState {
             white_queen_side: true,
             black_king_side: true,
             black_queen_side: true,
+            revoke_streaks: [0; 4],
             en_passant: None,
             prev_board: None,
         }
@@ -1070,29 +1077,53 @@ impl GameState {
             self.white_queen_side = true;
             self.black_king_side = true;
             self.black_queen_side = true;
+            self.revoke_streaks = [0; 4];
             self.en_passant = None;
         }
 
-        if board[7][4] != Some('K') {
-            self.white_king_side = false;
-            self.white_queen_side = false;
-        }
-        if board[7][7] != Some('R') {
-            self.white_king_side = false;
-        }
-        if board[7][0] != Some('R') {
-            self.white_queen_side = false;
-        }
-        if board[0][4] != Some('k') {
-            self.black_king_side = false;
-            self.black_queen_side = false;
-        }
-        if board[0][7] != Some('r') {
-            self.black_king_side = false;
-        }
-        if board[0][0] != Some('r') {
-            self.black_queen_side = false;
-        }
+        let legal_transition = self.prev_board.as_ref().is_some_and(|prev| {
+            let prev_fen = board_to_fen_placement(prev);
+            crate::analyzer::infer_uci_move(&prev_fen, placement, PlayerColor::White).is_some()
+                || crate::analyzer::infer_uci_move(&prev_fen, placement, PlayerColor::Black)
+                    .is_some()
+        });
+
+        let mut update_right = |right: &mut bool, idx: usize, present_on_home: bool| -> bool {
+            if !*right {
+                return false;
+            }
+            if present_on_home {
+                self.revoke_streaks[idx] = 0;
+                true
+            } else {
+                self.revoke_streaks[idx] = self.revoke_streaks[idx].saturating_add(1);
+                if legal_transition || self.revoke_streaks[idx] >= 2 {
+                    *right = false;
+                }
+                false
+            }
+        };
+
+        let emit_wk = update_right(
+            &mut self.white_king_side,
+            0,
+            board[7][4] == Some('K') && board[7][7] == Some('R'),
+        );
+        let emit_wq = update_right(
+            &mut self.white_queen_side,
+            1,
+            board[7][4] == Some('K') && board[7][0] == Some('R'),
+        );
+        let emit_bk = update_right(
+            &mut self.black_king_side,
+            2,
+            board[0][4] == Some('k') && board[0][7] == Some('r'),
+        );
+        let emit_bq = update_right(
+            &mut self.black_queen_side,
+            3,
+            board[0][4] == Some('k') && board[0][0] == Some('r'),
+        );
 
         if let Some(prev) = self.prev_board {
             if prev != board {
@@ -1121,19 +1152,21 @@ impl GameState {
             }
         }
 
-        self.prev_board = Some(board);
+        if legal_transition || self.prev_board.is_none() {
+            self.prev_board = Some(board);
+        }
 
         let mut castling = String::new();
-        if self.white_king_side {
+        if emit_wk {
             castling.push('K');
         }
-        if self.white_queen_side {
+        if emit_wq {
             castling.push('Q');
         }
-        if self.black_king_side {
+        if emit_bk {
             castling.push('k');
         }
-        if self.black_queen_side {
+        if emit_bq {
             castling.push('q');
         }
         if castling.is_empty() {
@@ -1149,6 +1182,31 @@ impl GameState {
             ep
         )
     }
+}
+
+fn board_to_fen_placement(board: &[[Option<char>; 8]; 8]) -> String {
+    let mut ranks = Vec::with_capacity(8);
+    for rank in board {
+        let mut s = String::new();
+        let mut empty = 0u8;
+        for &sq in rank {
+            match sq {
+                Some(ch) => {
+                    if empty > 0 {
+                        s.push(char::from(b'0' + empty));
+                        empty = 0;
+                    }
+                    s.push(ch);
+                }
+                None => empty += 1,
+            }
+        }
+        if empty > 0 {
+            s.push(char::from(b'0' + empty));
+        }
+        ranks.push(s);
+    }
+    ranks.join("/")
 }
 
 /// Reconstructs a valid FEN string from an 8x8 grid of classified screen squares.
@@ -1205,6 +1263,7 @@ pub struct BoardTracker {
     last_fen: Option<String>,
     last_board_img: Option<RgbaImage>,
     last_grid: Option<[[SquareLabel; 8]; 8]>,
+    last_active_color: Option<PlayerColor>,
     cached_monitor: Option<(Monitor, u32, u32)>,
 }
 
@@ -1216,6 +1275,7 @@ impl BoardTracker {
             last_fen: None,
             last_board_img: None,
             last_grid: None,
+            last_active_color: None,
             cached_monitor: None,
         }
     }
@@ -1224,6 +1284,7 @@ impl BoardTracker {
     pub fn reset_cache(&mut self) {
         self.last_board_img = None;
         self.last_grid = None;
+        self.last_active_color = None;
     }
 
     fn capture_board_fast(&mut self) -> Result<RgbaImage, Box<dyn Error>> {
@@ -1275,7 +1336,15 @@ impl BoardTracker {
                 if prev_img.width() == total_w && prev_img.height() == total_h =>
             {
                 if board_pixels_match(prev_img, &board_img) {
-                    return Ok(None);
+                    if self.last_active_color == Some(active_color) {
+                        return Ok(None);
+                    }
+                    self.last_active_color = Some(active_color);
+                    return Ok(Some(board_to_fen(
+                        prev_grid,
+                        self.config.player_color,
+                        active_color,
+                    )));
                 }
 
                 let mut next_grid = *prev_grid;
@@ -1303,14 +1372,14 @@ impl BoardTracker {
             }
         };
 
-        self.last_board_img = Some(board_img);
-        self.last_grid = Some(grid);
+        let fen = board_to_fen(&grid, self.config.player_color, active_color);
+        if is_valid_fen(&fen) {
+            self.last_board_img = Some(board_img);
+            self.last_grid = Some(grid);
+            self.last_active_color = Some(active_color);
+        }
 
-        Ok(Some(board_to_fen(
-            &grid,
-            self.config.player_color,
-            active_color,
-        )))
+        Ok(Some(fen))
     }
 
     /// Captures the board and returns `Ok(Some(fen))` only if the board state changed since the last check.
@@ -1319,12 +1388,10 @@ impl BoardTracker {
         active_color: PlayerColor,
     ) -> Result<Option<String>, Box<dyn Error>> {
         let fen = self.capture_fen(active_color)?;
-        if self.last_fen.as_deref() == Some(fen.as_str()) {
+        if !is_valid_fen(&fen) || self.last_fen.as_deref() == Some(fen.as_str()) {
             Ok(None)
         } else {
-            if is_valid_fen(&fen) {
-                self.last_fen = Some(fen.clone());
-            }
+            self.last_fen = Some(fen.clone());
             Ok(Some(fen))
         }
     }
@@ -1360,7 +1427,8 @@ fn square_pixels_match(
     w: u32,
     h: u32,
 ) -> bool {
-    let stride = (a.width() as usize) * 4;
+    let stride_a = (a.width() as usize) * 4;
+    let stride_b = (b.width() as usize) * 4;
     let a_raw = a.as_raw();
     let b_raw = b.as_raw();
 
@@ -1368,20 +1436,24 @@ fn square_pixels_match(
     let max_h = a.height().min(b.height());
     let pad_x = w / 10;
     let pad_y = h / 10;
-    let x_start = x0.min(max_w) + pad_x;
-    let x_end = (x0 + w).min(max_w).saturating_sub(pad_x).max(x_start);
-    let y_start = y0.min(max_h) + pad_y;
-    let y_end = (y0 + h).min(max_h).saturating_sub(pad_y).max(y_start);
+    let box_x_end = x0.saturating_add(w).min(max_w);
+    let box_y_end = y0.saturating_add(h).min(max_h);
+    let x_start = x0.saturating_add(pad_x).min(box_x_end);
+    let x_end = box_x_end.saturating_sub(pad_x).max(x_start);
+    let y_start = y0.saturating_add(pad_y).min(box_y_end);
+    let y_end = box_y_end.saturating_sub(pad_y).max(y_start);
 
     let mut y = y_start;
     while y < y_end {
-        let row_off = (y as usize) * stride;
+        let row_a = (y as usize) * stride_a;
+        let row_b = (y as usize) * stride_b;
         let mut x = x_start;
         while x < x_end {
-            let idx = row_off + (x as usize) * 4;
-            if a_raw[idx].abs_diff(b_raw[idx]) > 6
-                || a_raw[idx + 1].abs_diff(b_raw[idx + 1]) > 6
-                || a_raw[idx + 2].abs_diff(b_raw[idx + 2]) > 6
+            let idx_a = row_a + (x as usize) * 4;
+            let idx_b = row_b + (x as usize) * 4;
+            if a_raw[idx_a].abs_diff(b_raw[idx_b]) > 6
+                || a_raw[idx_a + 1].abs_diff(b_raw[idx_b + 1]) > 6
+                || a_raw[idx_a + 2].abs_diff(b_raw[idx_b + 2]) > 6
             {
                 return false;
             }
@@ -1595,6 +1667,17 @@ mod tests {
             "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 1"
         );
 
+        // Single transient frame with occluded h1 rook should NOT permanently revoke White kingside castling
+        let transient = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBN1 w - - 0 1";
+        assert_eq!(
+            gs.update_and_format_fen(transient, PlayerColor::White),
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBN1 w Qkq - 0 1"
+        );
+        assert_eq!(
+            gs.update_and_format_fen(after_c5, PlayerColor::White),
+            "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+        );
+
         // White moves king to e2 -> White castling permanently revoked
         let after_ke2 = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPPKPPP/RNBQ1BNR b - - 0 1";
         assert_eq!(
@@ -1608,6 +1691,16 @@ mod tests {
             gs.update_and_format_fen(after_ke1, PlayerColor::White),
             "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w kq - 0 1"
         );
+    }
+
+    #[test]
+    fn test_square_pixels_match_handles_different_dimensions() {
+        let a = RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 255]));
+        let b = RgbaImage::from_pixel(40, 40, Rgba([10, 20, 30, 255]));
+        assert!(square_pixels_match(&a, &b, 32, 32, 32, 32));
+        let mut c = b.clone();
+        c.put_pixel(11, 11, Rgba([200, 10, 10, 255]));
+        assert!(!square_pixels_match(&a, &c, 0, 0, 32, 32));
     }
 
     #[test]

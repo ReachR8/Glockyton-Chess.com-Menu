@@ -152,7 +152,7 @@ impl MoveAnalyzer {
         current_fen: &str,
         engine: &mut StockfishEngine,
     ) -> io::Result<Option<MoveAnalysis>> {
-        self.process_fen_with_book(current_fen, engine, false)
+        self.process_fen_with_book(current_fen, engine, false, None)
     }
 
     pub fn process_fen_with_book(
@@ -160,6 +160,7 @@ impl MoveAnalyzer {
         current_fen: &str,
         engine: &mut StockfishEngine,
         is_book: bool,
+        stop_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> io::Result<Option<MoveAnalysis>> {
         let Some(prev_fen) = self.previous_fen.clone() else {
             self.previous_fen = Some(current_fen.to_string());
@@ -185,16 +186,32 @@ impl MoveAnalyzer {
             .is_some_and(|(before, after)| newly_exposed_piece(&before, &after, self.player_color));
         self.previous_fen = Some(current_fen.to_string());
 
+        if is_book {
+            return Ok(Some(MoveAnalysis {
+                best_move: played_move.clone().unwrap_or_default(),
+                played_move,
+                material_delta,
+                piece_exposed_to_capture,
+                eval_before: None,
+                eval_after: None,
+                is_brilliant: false,
+                rating: MoveRating::Book,
+                cp_loss: 0,
+                accuracy: 100.0,
+            }));
+        }
+
         let before_fen = with_active_color(&prev_fen, self.player_color);
         let after_fen = with_active_color(current_fen, opponent(self.player_color));
 
         // Temporarily switch Stockfish to full strength at depth 14 with MultiPV=2, then restore.
         engine.set_limit_strength(false)?;
-        let before_res = engine.analyze_multipv_depth(&before_fen, FULL_STRENGTH_DEPTH, 2);
+        let before_res =
+            engine.analyze_multipv_depth_cancellable(&before_fen, FULL_STRENGTH_DEPTH, 2, stop_flag);
         let after_res = before_res
             .as_ref()
             .ok()
-            .map(|_| engine.analyze_fen_depth(&after_fen, FULL_STRENGTH_DEPTH));
+            .map(|_| engine.analyze_fen_depth_cancellable(&after_fen, FULL_STRENGTH_DEPTH, stop_flag));
         let _ = engine.set_multipv(1);
         let restore_res = engine.set_limit_strength(true);
 

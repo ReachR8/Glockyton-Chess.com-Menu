@@ -22,6 +22,16 @@ if (-not (Test-Path $templatesSrc)) {
     throw "Missing $templatesSrc"
 }
 
+$engineRs = Get-Content -Raw (Join-Path $repoRoot "src\engine.rs")
+if ($engineRs -notmatch 'EXPECTED_STOCKFISH_EXE_SHA256:\s*&str\s*=\s*"([0-9a-fA-F]{64})"') {
+    throw "Could not read EXPECTED_STOCKFISH_EXE_SHA256 from src\engine.rs"
+}
+$expectedHash = $matches[1].ToLowerInvariant()
+$actualHash = (Get-FileHash -Algorithm SHA256 $stockfishSrc).Hash.ToLowerInvariant()
+if ($actualHash -ne $expectedHash) {
+    throw "stockfish.exe SHA-256 mismatch! Expected $expectedHash, got $actualHash"
+}
+
 Write-Host "Building release binary..."
 & $cargo build --release
 if ($LASTEXITCODE -ne 0) {

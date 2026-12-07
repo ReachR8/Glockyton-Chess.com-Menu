@@ -73,28 +73,25 @@ pub fn draw_icon(
     let stroke = Stroke::new(1.5, color);
     match kind {
         IconKind::AppLogo => {
-            // Penrose triangle matching glockyton.cc website logo (64x64 viewBox)
+            // Penrose triangle matching glockyton.cc website logo (split into convex quads)
             let p = |x: f32, y: f32| {
                 Pos2::new(
                     center.x + (x - 32.0) / 28.0 * r,
                     center.y + (y - 32.0) / 28.0 * r,
                 )
             };
-            let arm_btm = vec![
-                p(11.0, 53.2), p(53.0, 53.2), p(56.5, 47.1),
-                p(21.5, 47.1), p(32.0, 29.0), p(28.5, 22.9),
-            ];
-            let arm_rgt = vec![
-                p(56.5, 47.1), p(35.5, 10.8), p(28.5, 10.8),
-                p(46.0, 41.1), p(25.0, 41.1), p(21.5, 47.1),
-            ];
-            let arm_lft = vec![
-                p(28.5, 10.8), p(7.5, 47.1), p(11.0, 53.2),
-                p(28.5, 22.9), p(39.0, 41.1), p(46.0, 41.1),
-            ];
-            painter.add(Shape::convex_polygon(arm_btm, Color32::from_rgb(15, 118, 110), Stroke::NONE));
-            painter.add(Shape::convex_polygon(arm_rgt, Color32::from_rgb(94, 234, 212), Stroke::NONE));
-            painter.add(Shape::convex_polygon(arm_lft, color, Stroke::NONE));
+            let teal_dark = Color32::from_rgb(15, 118, 110);
+            let teal_light = Color32::from_rgb(94, 234, 212);
+            for (quad, col) in [
+                ([p(11.0, 53.2), p(53.0, 53.2), p(56.5, 47.1), p(21.5, 47.1)], teal_dark),
+                ([p(11.0, 53.2), p(21.5, 47.1), p(32.0, 29.0), p(28.5, 22.9)], teal_dark),
+                ([p(56.5, 47.1), p(35.5, 10.8), p(28.5, 10.8), p(46.0, 41.1)], teal_light),
+                ([p(56.5, 47.1), p(46.0, 41.1), p(25.0, 41.1), p(21.5, 47.1)], teal_light),
+                ([p(28.5, 10.8), p(7.5, 47.1), p(11.0, 53.2), p(28.5, 22.9)], color),
+                ([p(28.5, 10.8), p(28.5, 22.9), p(39.0, 41.1), p(46.0, 41.1)], color),
+            ] {
+                painter.add(Shape::convex_polygon(quad.to_vec(), col, Stroke::NONE));
+            }
         }
         IconKind::Play => {
             // Chess pawn silhouette

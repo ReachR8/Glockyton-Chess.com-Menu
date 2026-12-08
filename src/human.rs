@@ -1,5 +1,7 @@
-use crate::engine::{CandidateLine, EvalScore, MIN_ELO};
+use crate::engine::{CandidateLine, EvalScore};
 use serde::{Deserialize, Serialize};
+
+pub const CALIBRATED_MULTIPV_THRESHOLD: u16 = 1650;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TempoPreset {
@@ -51,28 +53,39 @@ pub fn eval_to_cp(score: EvalScore) -> i32 {
     }
 }
 
+pub fn search_depth_for_elo(target_elo: u16) -> Option<u8> {
+    match target_elo {
+        ..=750 => Some(3),
+        751..=1050 => Some(5),
+        1051..=1350 => Some(7),
+        1351..=1650 => Some(10),
+        1651..=1950 => Some(12),
+        _ => None,
+    }
+}
+
 fn max_cp_loss_for_elo(target_elo: u16, blunder_protection: bool) -> i32 {
     if blunder_protection {
         match target_elo {
-            ..=700 => 220,
-            701..=1000 => 170,
-            1001..=1300 => 120,
-            1301..=1600 => 85,
-            1601..=1900 => 60,
-            1901..=2200 => 40,
-            2201..=2500 => 25,
-            _ => 15,
+            ..=700 => 380,
+            701..=1000 => 280,
+            1001..=1300 => 210,
+            1301..=1600 => 150,
+            1601..=1900 => 105,
+            1901..=2200 => 65,
+            2201..=2500 => 35,
+            _ => 18,
         }
     } else {
         match target_elo {
-            ..=700 => 450,
-            701..=1000 => 340,
-            1001..=1300 => 240,
-            1301..=1600 => 170,
-            1601..=1900 => 120,
-            1901..=2200 => 90,
-            2201..=2500 => 70,
-            _ => 40,
+            ..=700 => 600,
+            701..=1000 => 450,
+            1001..=1300 => 340,
+            1301..=1600 => 240,
+            1601..=1900 => 160,
+            1901..=2200 => 105,
+            2201..=2500 => 65,
+            _ => 35,
         }
     }
 }
@@ -81,20 +94,25 @@ fn softmax_temp_for_elo(target_elo: u16) -> f64 {
     let e = target_elo as f64;
     if e <= 1000.0 {
         let t = ((e - 500.0) / 500.0).clamp(0.0, 1.0);
-        190.0 - t * 80.0
+        340.0 - t * 130.0
     } else if e <= 1500.0 {
         let t = (e - 1000.0) / 500.0;
-        110.0 - t * 55.0
+        210.0 - t * 90.0
     } else if e <= 2000.0 {
         let t = (e - 1500.0) / 500.0;
-        55.0 - t * 30.0
+        120.0 - t * 75.0
     } else if e <= 2500.0 {
         let t = (e - 2000.0) / 500.0;
-        25.0 - t * 15.0
+        45.0 - t * 30.0
     } else {
         let t = ((e - 2500.0) / 500.0).clamp(0.0, 1.0);
-        10.0 - t * 7.0
+        15.0 - t * 11.0
     }
+}
+
+fn top_move_weight_scale(target_elo: u16) -> f64 {
+    let t = ((target_elo.saturating_sub(500)) as f64 / 1400.0).clamp(0.0, 1.0);
+    0.45 + t * 0.55
 }
 
 fn rand_unit_f64() -> f64 {
@@ -170,7 +188,7 @@ pub fn select_human_move(
     let top = candidates.first()?;
     let (smart_delay_ms, _) = compute_smart_delay_ms(candidates, cfg);
 
-    if !cfg.enabled && cfg.target_elo >= MIN_ELO {
+    if !cfg.enabled && cfg.target_elo >= CALIBRATED_MULTIPV_THRESHOLD {
         return Some(HumanMoveSelection {
             chosen: top.clone(),
             best_rank: 1,
@@ -212,13 +230,19 @@ pub fn select_human_move(
         }
 
         let mut weight = (-(cp_loss as f64) / temp).exp();
-        if cfg.enabled && cp_loss <= 25
+        if cfg.enabled
+            && cfg.target_elo >= 1400
+            && cp_loss <= 25
             && let Some(board) = board.as_ref()
             && is_developing_move(board, cand.uci_move.as_bytes())
         {
-            weight *= 1.5;
+            weight *= 1.2;
         }
         eligible.push((cand, cp_loss, weight));
+    }
+
+    if eligible.len() >= 2 && eligible[0].0.rank == 1 {
+        eligible[0].2 *= top_move_weight_scale(cfg.target_elo);
     }
 
     if eligible.is_empty() {
@@ -325,8 +349,71 @@ mod tests {
             let sel = select_human_move(&cands, cfg, "").expect("selection");
             assert_ne!(sel.chosen.uci_move, "h2h4");
             assert_ne!(sel.chosen.uci_move, "f2f3");
-            assert!(sel.cp_loss <= 85);
+            assert!(sel.cp_loss <= 150);
         }
+    }
+
+    #[test]
+    fn test_1300_elo_avoids_over_agreeing_with_top_engine_move() {
+        let cands = vec![
+            CandidateLine {
+                rank: 1,
+                uci_move: "e2e4".to_string(),
+                eval: Some(EvalScore::Centipawns(60)),
+                pv: vec!["e2e4".to_string()],
+                depth: 7,
+            },
+            CandidateLine {
+                rank: 2,
+                uci_move: "d2d4".to_string(),
+                eval: Some(EvalScore::Centipawns(25)),
+                pv: vec!["d2d4".to_string()],
+                depth: 7,
+            },
+            CandidateLine {
+                rank: 3,
+                uci_move: "c2c4".to_string(),
+                eval: Some(EvalScore::Centipawns(-20)),
+                pv: vec!["c2c4".to_string()],
+                depth: 7,
+            },
+            CandidateLine {
+                rank: 4,
+                uci_move: "g1f3".to_string(),
+                eval: Some(EvalScore::Centipawns(-80)),
+                pv: vec!["g1f3".to_string()],
+                depth: 7,
+            },
+            CandidateLine {
+                rank: 5,
+                uci_move: "b1c3".to_string(),
+                eval: Some(EvalScore::Centipawns(-120)),
+                pv: vec!["b1c3".to_string()],
+                depth: 7,
+            },
+        ];
+        let cfg = HumanPlayConfig {
+            enabled: true,
+            target_elo: 1300,
+            smart_timing: false,
+            blunder_protection: true,
+            tempo: TempoPreset::Natural,
+        };
+        let mut rank1_count = 0usize;
+        let trials = 400usize;
+        for _ in 0..trials {
+            let sel = select_human_move(&cands, cfg, "").expect("selection");
+            if sel.best_rank == 1 {
+                rank1_count += 1;
+            }
+        }
+        let agreement = rank1_count as f64 / trials as f64;
+        assert!(
+            agreement <= 0.45,
+            "1300 Elo top-1 engine agreement too high: {:.1}%",
+            agreement * 100.0
+        );
+        assert_eq!(search_depth_for_elo(1300), Some(7));
     }
 
     #[test]

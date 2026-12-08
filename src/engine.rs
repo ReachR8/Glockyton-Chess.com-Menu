@@ -397,6 +397,7 @@ impl StockfishEngine {
         )
     }
 
+    #[allow(dead_code)]
     pub fn analyze_multipv_position_movetime(
         &mut self,
         pos: &EnginePosition,
@@ -404,12 +405,22 @@ impl StockfishEngine {
         multipv: u8,
         stop_flag: Option<&AtomicBool>,
     ) -> io::Result<Vec<CandidateLine>> {
-        self.analyze_multipv_with_go(
-            pos,
-            &format!("go movetime {}", movetime_ms.max(10)),
-            multipv,
-            stop_flag,
-        )
+        self.analyze_multipv_position_bounded(pos, movetime_ms, None, multipv, stop_flag)
+    }
+
+    pub fn analyze_multipv_position_bounded(
+        &mut self,
+        pos: &EnginePosition,
+        movetime_ms: u64,
+        max_depth: Option<u8>,
+        multipv: u8,
+        stop_flag: Option<&AtomicBool>,
+    ) -> io::Result<Vec<CandidateLine>> {
+        let go_cmd = match max_depth {
+            Some(d) => format!("go depth {} movetime {}", d.max(1), movetime_ms.max(10)),
+            None => format!("go movetime {}", movetime_ms.max(10)),
+        };
+        self.analyze_multipv_with_go(pos, &go_cmd, multipv, stop_flag)
     }
 
     pub fn analyze_multipv_depth(

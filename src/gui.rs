@@ -168,6 +168,7 @@ pub struct ChessCoachApp {
     license_checking: bool,
     auth_generation: u64,
     license_rx: Option<mpsc::Receiver<LicenseCheckResult>>,
+    logout_rx: Option<mpsc::Receiver<bool>>,
     stockfish_downloading: bool,
     stockfish_rx: Option<mpsc::Receiver<Result<(), String>>>,
     next_heartbeat_at: Option<Instant>,
@@ -288,6 +289,7 @@ impl Default for ChessCoachApp {
             license_checking,
             auth_generation: 0,
             license_rx,
+            logout_rx: None,
             stockfish_downloading: false,
             stockfish_rx: None,
             next_heartbeat_at: None,
@@ -318,7 +320,7 @@ impl ChessCoachApp {
                 Ok((sess, token)) => {
                     let saved = SavedSession {
                         username: sess.username.clone(),
-                        session_token: token.clone(),
+                        session_token: token,
                         session_id: sess.session_id.clone(),
                     };
                     let book = if sess.tier != "lite_1d" {
@@ -1558,6 +1560,19 @@ impl eframe::App for ChessCoachApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(rx) = self.logout_rx.take() {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.logout_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                result if self.license_session.is_none() && !self.license_checking => {
+                    self.license_status = if matches!(result, Ok(true)) { "Signed out." }
+                        else { "Signed out locally. Server sign-out could not be confirmed." }.into();
+                }
+                _ => {}
+            }
+        }
         if self.watching && self.stop_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             self.watching = false;
             self.show_overlay = false;
@@ -2960,7 +2975,16 @@ impl eframe::App for ChessCoachApp {
                                         )
                                         .clicked()
                                         {
-                                            self.lock_session("Signed out.".to_string(), true);
+                                            if let Some(saved) = self.saved_session.take() {
+                                                let (tx, rx) = mpsc::channel();
+                                                self.logout_rx = Some(rx);
+                                                let repaint = ctx.clone();
+                                                thread::spawn(move || {
+                                                    let _ = tx.send(license::revoke_saved_session(&saved));
+                                                    repaint.request_repaint();
+                                                });
+                                            }
+                                            self.lock_session("Signed out locally.".to_string(), true);
                                         }
                                     },
                                 );
@@ -3220,19 +3244,29 @@ fn handle_settled_fen(
         .min(lease_max_movetime) as u64;
     let overlay_id = ViewportId::from_hash_of("chess_board_overlay");
 
-    let use_multipv = prefs_snap.human_play || prefs_snap.smart_timing
-        || applied_elo < MIN_ELO
+    let use_calibrated_sampling =
+        prefs_snap.human_play || applied_elo < human::CALIBRATED_MULTIPV_THRESHOLD;
+    let use_multipv = use_calibrated_sampling
+        || prefs_snap.smart_timing
         || (is_paid_tier && prefs_snap.show_multi_arrows);
 
     if use_multipv {
-        let multipv = if prefs_snap.human_play || applied_elo < MIN_ELO {
-            5
+        let multipv = if use_calibrated_sampling { 6 } else { 3 };
+        let keep_engine_elo = !use_calibrated_sampling && applied_elo >= MIN_ELO;
+        let max_depth = if use_calibrated_sampling {
+            human::search_depth_for_elo(applied_elo)
         } else {
-            3
+            None
         };
-        let keep_engine_elo = !prefs_snap.human_play && applied_elo >= MIN_ELO;
-        let mpv_res = stockfish.set_limit_strength(keep_engine_elo).and_then(|()|
-            stockfish.analyze_multipv_position_movetime(&engine_pos, movetime_ms, multipv, Some(stop_flag.as_ref())));
+        let mpv_res = stockfish.set_limit_strength(keep_engine_elo).and_then(|()| {
+            stockfish.analyze_multipv_position_bounded(
+                &engine_pos,
+                movetime_ms,
+                max_depth,
+                multipv,
+                Some(stop_flag.as_ref()),
+            )
+        });
         let restored = stockfish.set_limit_strength(true);
         let mpv_res = mpv_res.and_then(|lines| restored.map(|()| lines));
 
